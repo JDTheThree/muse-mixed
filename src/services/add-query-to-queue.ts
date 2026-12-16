@@ -69,20 +69,41 @@ export default class AddQueryToQueue {
     // Acknowledge before database work can exhaust Discord's response window.
     await interaction.deferReply({ephemeral: false});
 
-    const {playlistLimit} = await getGuildSettings(guildId);
-
-    let [newSongs, extraMsg] = await this.getSongs.getSongs(query, playlistLimit, shouldSplitChapters);
-
-    if (newSongs.length === 0) {
-      throw new Error('no songs found');
+    const needsConnection = player.voiceConnection === null;
+    const savedCurrent = player.getCurrent();
+    let connectionPromise: Promise<void> | undefined;
+    if (needsConnection) {
+      // Overlap Discord's voice handshake with song resolution to cut cold-start latency.
+      connectionPromise = player.connect(targetVoiceChannel);
+      void connectionPromise.catch(() => undefined);
+      if (savedCurrent) {
+        player.prepareAudio(savedCurrent);
+      }
     }
 
-    if (shuffleAdditions) {
-      newSongs = shuffle(uniqueSongs(newSongs));
-    }
+    let newSongs: SongMetadata[];
+    let extraMsg: string;
+    try {
+      const {playlistLimit} = await getGuildSettings(guildId);
+      [newSongs, extraMsg] = await this.getSongs.getSongs(query, playlistLimit, shouldSplitChapters);
 
-    if (this.config.ENABLE_SPONSORBLOCK) {
-      newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
+      if (newSongs.length === 0) {
+        throw new Error('no songs found');
+      }
+
+      if (shuffleAdditions) {
+        newSongs = shuffle(uniqueSongs(newSongs));
+      }
+
+      if (this.config.ENABLE_SPONSORBLOCK) {
+        newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
+      }
+    } catch (error: unknown) {
+      if (needsConnection && !savedCurrent) {
+        player.disconnect();
+      }
+
+      throw error;
     }
 
     const queuedSongs = newSongs.map(song => ({
@@ -90,13 +111,13 @@ export default class AddQueryToQueue {
       addedInChannelId: interaction.channel!.id,
       requestedBy: interaction.member!.user.id,
     }));
-    const needsConnection = player.voiceConnection === null;
     if (needsConnection) {
-      // A failed join must not leave an unacknowledged request in the queue.
-      // Resolve audio during the handshake without changing the saved queue.
-      const connection = player.connect(targetVoiceChannel);
-      player.prepareAudio(player.getCurrent() ?? queuedSongs[0]);
-      await connection;
+      // Resolve audio during any remaining voice handshake without changing the saved queue.
+      if (!savedCurrent) {
+        player.prepareAudio(queuedSongs[0]);
+      }
+
+      await connectionPromise;
     } else {
       // Let an existing session recover without changing its channel or paused state.
       await player.ensureVoiceConnectionReady({disconnectOnTimeout: true});
@@ -196,19 +217,39 @@ export default class AddQueryToQueue {
     const guildId = guild.id;
     const player = this.playerManager.get(guildId);
     const currentQueueEntryId = player.getCurrentQueueEntryId();
-    const {playlistLimit} = await getGuildSettings(guildId);
-
-    let [newSongs, extraMsg] = await this.getSongs.getSongs(trimmedQuery, playlistLimit, shouldSplitChapters);
-    if (newSongs.length === 0) {
-      throw new Error('no songs found');
+    const needsConnection = player.voiceConnection === null;
+    const savedCurrent = player.getCurrent();
+    let connectionPromise: Promise<void> | undefined;
+    if (needsConnection) {
+      connectionPromise = player.connect(targetVoiceChannel);
+      void connectionPromise.catch(() => undefined);
+      if (savedCurrent) {
+        player.prepareAudio(savedCurrent);
+      }
     }
 
-    if (shuffleAdditions) {
-      newSongs = shuffle(uniqueSongs(newSongs));
-    }
+    let newSongs: SongMetadata[];
+    let extraMsg: string;
+    try {
+      const {playlistLimit} = await getGuildSettings(guildId);
+      [newSongs, extraMsg] = await this.getSongs.getSongs(trimmedQuery, playlistLimit, shouldSplitChapters);
+      if (newSongs.length === 0) {
+        throw new Error('no songs found');
+      }
 
-    if (this.config.ENABLE_SPONSORBLOCK) {
-      newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
+      if (shuffleAdditions) {
+        newSongs = shuffle(uniqueSongs(newSongs));
+      }
+
+      if (this.config.ENABLE_SPONSORBLOCK) {
+        newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
+      }
+    } catch (error: unknown) {
+      if (needsConnection && !savedCurrent) {
+        player.disconnect();
+      }
+
+      throw error;
     }
 
     const queuedSongs = newSongs.map(song => ({
@@ -217,11 +258,12 @@ export default class AddQueryToQueue {
       requestedBy: userId,
     }));
 
-    const needsConnection = player.voiceConnection === null;
     if (needsConnection) {
-      const connection = player.connect(targetVoiceChannel);
-      player.prepareAudio(player.getCurrent() ?? queuedSongs[0]);
-      await connection;
+      if (!savedCurrent) {
+        player.prepareAudio(queuedSongs[0]);
+      }
+
+      await connectionPromise;
     } else {
       await player.ensureVoiceConnectionReady({disconnectOnTimeout: true});
     }

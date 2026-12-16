@@ -1030,10 +1030,6 @@ export default class {
     playback?: PlayerPlaybackAttemptContext,
   ): Promise<Readable | null> {
     const isCurrent = () => !playback || this.playbackAttempts.owns(playback);
-    let ffmpegInput: string | null;
-    const ffmpegInputOptions: string[] = [];
-    let shouldCacheVideo = false;
-
     const cacheKey = this.getAudioCacheKey(song, options.to);
     const cacheHash = this.getHashForCache(cacheKey);
     const cachedEntry = await this.fileCache.getEntryFor(cacheHash);
@@ -1041,9 +1037,70 @@ export default class {
       return null;
     }
 
-    ffmpegInput = cachedEntry?.path ?? null;
+    const ffmpegInput = cachedEntry?.path ?? null;
 
-    if (!ffmpegInput) {
+    const buildRemoteStreamOptions = (mediaSource: YtDlpMediaSource) => {
+      const remoteInputOptions = [
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_delay_max',
+        '5',
+        '-analyzeduration',
+        '0',
+        '-probesize',
+        '65536',
+        ...this.buildFfmpegHeaderOptions(mediaSource.headers),
+      ];
+
+      if (options.seek) {
+        remoteInputOptions.push('-ss', options.seek.toString());
+      }
+
+      if (options.to) {
+        remoteInputOptions.push('-to', options.to.toString());
+      }
+
+      const MAX_CACHE_LENGTH_SECONDS = 30 * 60; // 30 minutes
+      const shouldCache = !mediaSource.isLive && song.length < MAX_CACHE_LENGTH_SECONDS && !options.seek;
+      debug(shouldCache ? 'Caching video' : 'Not caching video');
+
+      return {
+        url: mediaSource.url,
+        cacheKey,
+        ffmpegInputOptions: remoteInputOptions,
+        cache: shouldCache,
+        copyAudio: Boolean(mediaSource.canCopyOpus) && !options.seek && !options.to,
+      };
+    };
+
+    let readStreamOptions: {
+      url: string;
+      cacheKey: string;
+      ffmpegInputOptions?: string[];
+      cache?: boolean;
+      copyAudio?: boolean;
+    };
+
+    if (ffmpegInput) {
+      const localInputOptions: string[] = [];
+      if (options.seek) {
+        localInputOptions.push('-ss', options.seek.toString());
+      }
+
+      if (options.to) {
+        localInputOptions.push('-to', options.to.toString());
+      }
+
+      readStreamOptions = {
+        url: ffmpegInput,
+        cacheKey,
+        ffmpegInputOptions: localInputOptions,
+        cache: false,
+        copyAudio: false,
+      };
+    } else {
       let mediaSource = await this.takePrefetchedMediaSource(song);
       if (!isCurrent()) {
         return null;
@@ -1054,52 +1111,22 @@ export default class {
         return null;
       }
 
-      ffmpegInput = mediaSource.url;
-
-      // Don't cache livestreams or long videos
-      const MAX_CACHE_LENGTH_SECONDS = 30 * 60; // 30 minutes
-      shouldCacheVideo = !mediaSource.isLive && song.length < MAX_CACHE_LENGTH_SECONDS && !options.seek;
-
-      debug(shouldCacheVideo ? 'Caching video' : 'Not caching video');
-
-      ffmpegInputOptions.push(...[
-        '-reconnect',
-        '1',
-        '-reconnect_streamed',
-        '1',
-        '-reconnect_delay_max',
-        '5',
-      ]);
-
-      const headerOptions = this.buildFfmpegHeaderOptions(mediaSource.headers);
-      ffmpegInputOptions.push(...headerOptions);
-
       await this.waitForMediaAvailability(mediaSource.availableAt);
-    }
+      if (!isCurrent()) {
+        return null;
+      }
 
-    if (!isCurrent()) {
-      return null;
+      readStreamOptions = buildRemoteStreamOptions(mediaSource);
     }
-
-    if (options.seek) {
-      ffmpegInputOptions.push('-ss', options.seek.toString());
-    }
-
-    if (options.to) {
-      ffmpegInputOptions.push('-to', options.to.toString());
-    }
-
-    const readStreamOptions = {
-      url: ffmpegInput,
-      cacheKey,
-      ffmpegInputOptions,
-      cache: shouldCacheVideo,
-    };
 
     try {
       return await (cachedEntry
         ? this.createReadStream(readStreamOptions)
-        : this.createRemoteReadStream(readStreamOptions, isCurrent));
+        : this.createRemoteReadStream(readStreamOptions, isCurrent, async () => {
+          const validated = await this.fetchMediaSource(song, true);
+          await this.waitForMediaAvailability(validated.availableAt);
+          return buildRemoteStreamOptions(validated);
+        }));
     } catch (error: unknown) {
       if (!isCurrent()) {
         return null;
@@ -1216,10 +1243,10 @@ export default class {
       });
   }
 
-  private async fetchMediaSource(song: QueuedSong): Promise<YtDlpMediaSource> {
+  private async fetchMediaSource(song: QueuedSong, checkFormats = false): Promise<YtDlpMediaSource> {
     return song.source === MediaSource.SoundCloud
-      ? getSoundCloudMediaSource(song.url)
-      : getYouTubeMediaSource(song.url);
+      ? getSoundCloudMediaSource(song.url, {checkFormats})
+      : getYouTubeMediaSource(song.url, {checkFormats});
   }
 
   // Resolving early lets any yt-dlp available_at wait elapse while the current song plays.
@@ -1515,9 +1542,13 @@ export default class {
   }
 
   private async createRemoteReadStream(
-    options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean},
+    options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean; copyAudio?: boolean},
     isCurrent: () => boolean,
+    refreshOnForbidden?: () => Promise<{url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean; copyAudio?: boolean}>,
   ): Promise<Readable | null> {
+    let currentOptions = options;
+    let refreshedValidatedFormat = false;
+
     for (const delayMs of MEDIA_FORBIDDEN_RETRY_DELAYS_MS) {
       // Stop, seek, or a newer play request can retire this attempt during a wait.
       if (!isCurrent()) {
@@ -1527,7 +1558,7 @@ export default class {
       try {
         // Retries must run sequentially so each one follows the wait.
         // eslint-disable-next-line no-await-in-loop
-        return await this.createReadStream(options);
+        return await this.createReadStream(currentOptions);
       } catch (error: unknown) {
         if (!isCurrent()) {
           return null;
@@ -1540,13 +1571,27 @@ export default class {
         console.warn(`Media URL returned 403 Forbidden for guild ${this.guildId}, retrying in ${delayMs / 1000}s.`);
         // eslint-disable-next-line no-await-in-loop
         await sleep(delayMs);
+
+        if (!isCurrent()) {
+          return null;
+        }
+
+        if (refreshOnForbidden && !refreshedValidatedFormat) {
+          refreshedValidatedFormat = true;
+          try {
+            // eslint-disable-next-line no-await-in-loop
+            currentOptions = await refreshOnForbidden();
+          } catch (refreshError: unknown) {
+            debug(`Validated format refresh failed for guild ${this.guildId}: ${sanitizeFfmpegError(refreshError)}`);
+          }
+        }
       }
     }
 
-    return isCurrent() ? this.createReadStream(options) : null;
+    return isCurrent() ? this.createReadStream(currentOptions) : null;
   }
 
-  private async createReadStream(options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean}): Promise<Readable> {
+  private async createReadStream(options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean; copyAudio?: boolean}): Promise<Readable> {
     return new Promise((resolve, reject) => {
       const capacitor = new WriteStream();
       const startupProbeStream = capacitor.createReadStream();
@@ -1670,7 +1715,7 @@ export default class {
       const stream = ffmpeg(options.url)
         .inputOptions(options?.ffmpegInputOptions ?? ['-re'])
         .noVideo()
-        .audioCodec('libopus')
+        .audioCodec(options.copyAudio ? 'copy' : 'libopus')
         .outputFormat('webm')
         .on('error', error => {
           destroyCacheWrite();

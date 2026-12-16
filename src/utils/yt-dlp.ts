@@ -45,6 +45,7 @@ export interface YtDlpMediaSource {
   readonly isLive: boolean;
   // Unix seconds before which the site rejects the URL (yt-dlp sleeps until then before downloading).
   readonly availableAt?: number;
+  readonly canCopyOpus?: boolean;
 }
 
 export interface YtDlpUpdateResult {
@@ -115,6 +116,16 @@ export const getExecutable = () => {
   const configuredPath = firstNonEmpty(process.env.YT_DLP_PATH, process.env.MUSE_BUNDLED_YT_DLP_PATH);
 
   return configuredPath ?? 'yt-dlp';
+};
+
+export const getYtDlpCacheDir = () => {
+  const configuredCacheDir = firstNonEmpty(process.env.YT_DLP_CACHE_DIR);
+  if (configuredCacheDir) {
+    return path.resolve(configuredCacheDir);
+  }
+
+  const dataDir = firstNonEmpty(process.env.DATA_DIR) ?? './data';
+  return path.resolve(dataDir, 'yt-dlp-cache');
 };
 
 const getExecaErrorMessage = (error: unknown) => {
@@ -316,21 +327,26 @@ export const updateYtDlp = async (): Promise<YtDlpUpdateResult> => {
   };
 };
 
-const extractMedia = async (url: string, playlistLimit?: number, useYouTubeCookies = true): Promise<YtDlpResponse & SoundCloudMetadata> => {
+const extractMedia = async (
+  url: string,
+  playlistLimit?: number,
+  useYouTubeCookies = true,
+  checkFormats = false,
+): Promise<YtDlpResponse & SoundCloudMetadata> => {
   try {
     return await withTemporaryCookies(async cookiesPath => {
       const args = [
         '--dump-single-json',
         ...(playlistLimit === undefined ? ['--no-playlist'] : ['--flat-playlist', '--playlist-end', String(playlistLimit)]),
-        // Listed media formats can still return 403; validate playback URLs before handing them to FFmpeg.
-        ...(playlistLimit === undefined ? ['--check-formats'] : []),
+        ...(playlistLimit === undefined && checkFormats ? ['--check-formats'] : []),
         '--skip-download',
         '--no-warnings',
-        '--no-cache-dir',
+        '--cache-dir',
+        getYtDlpCacheDir(),
         '--js-runtimes',
         'node',
         '-f',
-        'bestaudio/best',
+        'bestaudio[ext=webm][acodec=opus]/bestaudio/best',
         '-S',
         'proto:https',
       ];
@@ -348,6 +364,7 @@ const extractMedia = async (url: string, playlistLimit?: number, useYouTubeCooki
         }));
       } catch (error: unknown) {
         if (playlistLimit !== undefined
+          || !checkFormats
           || !isExecaError(error)
           || !/Requested format is not available/i.test(error.stderr ?? '')) {
           throw error;
@@ -391,16 +408,24 @@ const toMediaSource = (response: YtDlpResponse): YtDlpMediaSource => {
     throw new Error('yt-dlp did not return a playable media URL.');
   }
 
+  const ext = (download.ext ?? response.ext ?? '').toLowerCase();
+  const acodec = (download.acodec ?? response.acodec ?? '').toLowerCase();
+  const canCopyOpus = ext === 'webm' && (acodec === 'opus' || acodec.startsWith('opus'));
+
   return {
     url: download.url,
     headers: normalizeHeaders(download.http_headers ?? response.http_headers),
     isLive: Boolean(response.is_live ?? (response.live_status === 'is_live')),
     availableAt: download.available_at ?? response.available_at,
+    canCopyOpus,
   };
 };
 
-export const getYouTubeMediaSource = async (videoIdOrUrl: string): Promise<YtDlpMediaSource> => (
-  toMediaSource(await extractMedia(toYouTubeWatchUrl(videoIdOrUrl)))
+export const getYouTubeMediaSource = async (
+  videoIdOrUrl: string,
+  options: {checkFormats?: boolean} = {},
+): Promise<YtDlpMediaSource> => (
+  toMediaSource(await extractMedia(toYouTubeWatchUrl(videoIdOrUrl), undefined, true, options.checkFormats ?? false))
 );
 
 export const getYouTubeMetadata = async (videoIdOrUrl: string): Promise<YouTubeMetadata> => (
@@ -411,6 +436,9 @@ export const getSoundCloudMetadata = async (url: string, playlistLimit: number):
   extractMedia(url, Math.max(1, Math.floor(playlistLimit)), false)
 );
 
-export const getSoundCloudMediaSource = async (url: string): Promise<YtDlpMediaSource> => (
-  toMediaSource(await extractMedia(url, undefined, false))
+export const getSoundCloudMediaSource = async (
+  url: string,
+  options: {checkFormats?: boolean} = {},
+): Promise<YtDlpMediaSource> => (
+  toMediaSource(await extractMedia(url, undefined, false, options.checkFormats ?? false))
 );

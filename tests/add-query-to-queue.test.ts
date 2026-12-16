@@ -749,7 +749,9 @@ describe('AddQueryToQueue voice connection failures', () => {
     expect(player.getQueue()).toEqual([]);
     expect(play).not.toHaveBeenCalled();
     expect(interaction.editReply).not.toHaveBeenCalled();
-    expect(player.prepareAudio).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(player.prepareAudio).toHaveBeenCalledOnce();
+    });
     expect(player.prepareAudio).toHaveBeenCalledWith(hasSavedQueue ? current : makeQueuedSong('New song'));
 
     connection.release();
@@ -818,6 +820,35 @@ describe('AddQueryToQueue voice connection failures', () => {
     expect(player.getQueue().map(song => song.title)).toEqual(['New song']);
     expect(play).toHaveBeenCalledOnce();
     expect(replyContent(interaction)).toBe('u betcha, **New song** added to the queue (resuming playback)');
+  });
+
+  it('starts the voice connection in parallel before getSongs resolves on a cold join', async () => {
+    const player = new Player({} as never, GUILD_ID);
+    const songsBarrier = makePromiseBarrier();
+    const connect = vi.spyOn(player, 'connect').mockImplementation(async () => {
+      player.voiceConnection = {state: {status: 'ready'}} as never;
+    });
+    const play = vi.spyOn(player, 'play').mockResolvedValue(undefined);
+    const {service} = makeService({
+      player,
+      getSongs: async () => {
+        await songsBarrier.wait();
+        return [[makeSong('Parallel song')], ''];
+      },
+    });
+    const interaction = makeInteraction();
+
+    const pending = addToQueue(service, interaction);
+    await songsBarrier.entered;
+
+    expect(connect).toHaveBeenCalledOnce();
+    expect(player.getCurrent()).toBeNull();
+
+    songsBarrier.release();
+    await pending;
+
+    expect(player.getCurrent()?.title).toBe('Parallel song');
+    expect(play).toHaveBeenCalledOnce();
   });
 });
 

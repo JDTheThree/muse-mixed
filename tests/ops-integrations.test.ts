@@ -484,10 +484,8 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     [410, 'Gone', true, 1],
     [403, 'Forbidden', false, 3],
     [429, 'Too Many Requests', false, 1],
-  ] as const)('preserves HTTP %s playback handling after checked SoundCloud formats are rejected', async (status, reason, permanent, ffmpegAttempts) => {
-    dependencyMocks.execa
-      .mockRejectedValueOnce({stderr: 'ERROR: [soundcloud] fixture: Requested format is not available. Use --list-formats for a list of available formats'})
-      .mockResolvedValueOnce({stdout: VALID_MEDIA_RESPONSE});
+  ] as const)('preserves HTTP %s playback handling for SoundCloud media responses', async (status, reason, permanent, ffmpegAttempts) => {
+    dependencyMocks.execa.mockResolvedValue({stdout: VALID_MEDIA_RESPONSE});
     dependencyMocks.ffmpeg.mockImplementation(() => makeFfmpegCommand({
       startupError: new Error(`Server returned ${status} ${reason}`),
     }));
@@ -516,14 +514,16 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
         expect(warning).toHaveBeenCalledTimes(ffmpegAttempts - 1);
       }
 
-      expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
       const firstArgs = dependencyMocks.execa.mock.calls[0][1] as string[];
-      const secondArgs = dependencyMocks.execa.mock.calls[1][1] as string[];
-      expect(firstArgs).toContain('--check-formats');
-      expect(secondArgs).toEqual(firstArgs.map(arg => arg === '--check-formats' ? '--no-check-formats' : arg));
-      expect(secondArgs).not.toContain('--check-formats');
-      expect(secondArgs).not.toContain('--cookies');
-      expect(dependencyMocks.execa.mock.calls.map(call => call[2])).toEqual([{timeout: 45_000}, {timeout: 45_000}]);
+      expect(firstArgs).not.toContain('--check-formats');
+      expect(firstArgs).not.toContain('--cookies');
+      if (status === 403) {
+        expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+        expect(dependencyMocks.execa.mock.calls[1][1]).toContain('--check-formats');
+      } else {
+        expect(dependencyMocks.execa).toHaveBeenCalledTimes(1);
+      }
+
       expect(dependencyMocks.ffmpeg).toHaveBeenCalledTimes(ffmpegAttempts);
       expect(dependencyMocks.ffmpeg).toHaveBeenCalledWith('https://media.example/requested.webm');
       const command = dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>;
@@ -535,12 +535,13 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     }
   });
 
-  it('bounds an unsuccessful unchecked-format fallback to one retry', async () => {
+  it('bounds an unsuccessful checked-format fallback to one retry', async () => {
     dependencyMocks.execa.mockRejectedValue({stderr: 'ERROR: Requested format is not available'});
 
-    await expect(getYouTubeMediaSource('abcdefghijk')).rejects.not.toBeInstanceOf(YtDlpMediaUnavailableError);
+    await expect(getYouTubeMediaSource('abcdefghijk', {checkFormats: true})).rejects.not.toBeInstanceOf(YtDlpMediaUnavailableError);
 
     expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+    expect(dependencyMocks.execa.mock.calls[0][1]).toContain('--check-formats');
     expect(dependencyMocks.execa.mock.calls[1][1]).toContain('--no-check-formats');
   });
 
@@ -565,7 +566,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     });
 
     try {
-      await expect(getYouTubeMediaSource('abcdefghijk')).resolves.toMatchObject({
+      await expect(getYouTubeMediaSource('abcdefghijk', {checkFormats: true})).resolves.toMatchObject({
         url: 'https://media.example/requested.webm',
         headers: {Authorization: 'Bearer media-token', 'User-Agent': 'Muse ops test'},
       });
@@ -606,7 +607,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     expect(dependencyMocks.execa.mock.calls[0][1]).not.toContain('--no-check-formats');
   });
 
-  it('uses the bounded single-video Node-runtime extraction contract and normalizes the selected download', async () => {
+  it('uses the bounded single-video Node-runtime extraction contract with persistent cache and normalizes the selected download', async () => {
     process.env.YT_DLP_PATH = '/fake/yt-dlp';
 
     await expect(getYouTubeMediaSource('abcdefghijk')).resolves.toEqual({
@@ -616,18 +617,20 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
         'User-Agent': 'Muse ops test',
       },
       isLive: true,
+      availableAt: undefined,
+      canCopyOpus: false,
     });
     expect(dependencyMocks.execa).toHaveBeenCalledWith('/fake/yt-dlp', [
       '--dump-single-json',
       '--no-playlist',
-      '--check-formats',
       '--skip-download',
       '--no-warnings',
-      '--no-cache-dir',
+      '--cache-dir',
+      path.resolve('./data/yt-dlp-cache'),
       '--js-runtimes',
       'node',
       '-f',
-      'bestaudio/best',
+      'bestaudio[ext=webm][acodec=opus]/bestaudio/best',
       '-S',
       'proto:https',
       'https://www.youtube.com/watch?v=abcdefghijk',
@@ -636,10 +639,32 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     });
   });
 
+  it('uses FFmpeg audio stream copy when yt-dlp returns native webm/opus without seek', async () => {
+    dependencyMocks.execa.mockResolvedValue({
+      stdout: JSON.stringify({
+        url: 'https://media.example/native-opus.webm',
+        ext: 'webm',
+        acodec: 'opus',
+        http_headers: {'User-Agent': 'Muse ops test'},
+        is_live: false,
+      }),
+    });
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const stream = await (player as unknown as {
+      getStream(input: QueuedSong): Promise<Readable>;
+    }).getStream(makeUncachedYouTubeSong('Native Opus'));
+    const command = dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>;
+
+    expect(command.audioCodec).toHaveBeenCalledWith('copy');
+    expect(command.outputFormat).toHaveBeenCalledWith('webm');
+    stream.destroy();
+    await flushAsyncWork();
+  });
+
   it.each([
     [MediaSource.Youtube, 'abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk'],
     [MediaSource.SoundCloud, 'https://soundcloud.com/artist/track', 'https://soundcloud.com/artist/track'],
-  ])('requests format validation and hands fresh media and normalized headers to ffmpeg for source %s', async (source, url, extractionUrl) => {
+  ])('extracts fresh media without eager format probes and hands fast-probe options and headers to ffmpeg for source %s', async (source, url, extractionUrl) => {
     process.env.YT_DLP_PATH = '/fake/yt-dlp';
     const fileCache = {
       getEntryFor: vi.fn().mockResolvedValue(null),
@@ -665,7 +690,8 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     const command = dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>;
 
     expect(dependencyMocks.ffmpeg).toHaveBeenCalledWith('https://media.example/requested.webm');
-    expect(dependencyMocks.execa.mock.calls[0][1]).toEqual(expect.arrayContaining(['--no-playlist', '--check-formats']));
+    expect(dependencyMocks.execa.mock.calls[0][1]).toEqual(expect.arrayContaining(['--no-playlist', '--cache-dir']));
+    expect(dependencyMocks.execa.mock.calls[0][1]).not.toContain('--check-formats');
     expect(dependencyMocks.execa.mock.calls[0][1].at(-1)).toBe(extractionUrl);
     expect(dependencyMocks.execa.mock.calls[0][2]).toEqual({timeout: 45_000});
     expect(command.inputOptions).toHaveBeenCalledWith([
@@ -675,6 +701,10 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
       '1',
       '-reconnect_delay_max',
       '5',
+      '-analyzeduration',
+      '0',
+      '-probesize',
+      '65536',
       '-headers',
       'Authorization: Bearer media-token\r\nUser-Agent: Muse ops test\r\n',
     ]);
@@ -989,7 +1019,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     stream.destroy();
   });
 
-  it('retries the same media URL after a startup 403 instead of failing immediately', async () => {
+  it('refreshes with checked formats after a startup 403 instead of failing immediately', async () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     dependencyMocks.ffmpeg
       .mockImplementationOnce(() => makeFfmpegCommand({startupError: new Error('Server returned 403 Forbidden (access denied)')}))
@@ -1003,7 +1033,9 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     expect(dependencyMocks.sleep).toHaveBeenCalledWith(5_000);
     expect(dependencyMocks.ffmpeg).toHaveBeenCalledTimes(2);
     expect(dependencyMocks.ffmpeg).toHaveBeenNthCalledWith(2, 'https://media.example/requested.webm');
-    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+    expect(dependencyMocks.execa.mock.calls[0][1]).not.toContain('--check-formats');
+    expect(dependencyMocks.execa.mock.calls[1][1]).toContain('--check-formats');
     expect(warning).toHaveBeenCalledOnce();
     stream.destroy();
   });
