@@ -266,6 +266,7 @@ describe('command metadata', () => {
     expect(findOption(serialized.get('config')!, 'set-reduce-vol-when-voice-target', 'volume')).toMatchObject({min_value: 0, max_value: 100});
     expect(findOption(serialized.get('config')!, 'set-default-volume', 'level')).toMatchObject({min_value: 0, max_value: 100});
     expect(findOption(serialized.get('config')!, 'set-default-queue-page-size', 'page-size')).toMatchObject({min_value: 1, max_value: 30});
+    expect(findOption(serialized.get('config')!, 'set-play-command', 'name')).toMatchObject({min_length: 1, max_length: 32});
   });
 
   it('limits /config to members with Manage Guild by default', () => {
@@ -673,6 +674,8 @@ describe('/config get', () => {
     expect(description).not.toContain('queueAddResponseEphemeral');
     const subcommands = new Config().slashCommand.toJSON().options!.map(option => option.name);
     expect(subcommands).not.toContain('set-queue-add-response-hidden');
+    expect(subcommands).toContain('set-play-command');
     expect(description).toContain('**Reduce volume when people speak target**: 23');
+    expect(description).toContain('**Play command**: /play');
   });
 });

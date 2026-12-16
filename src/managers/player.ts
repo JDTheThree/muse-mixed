@@ -1,4 +1,4 @@
-import {inject, injectable} from 'inversify';
+import {inject, injectable, optional} from 'inversify';
 import {TYPES} from '../types.js';
 import Player from '../services/player.js';
 import FileCacheProvider from '../services/file-cache.js';
@@ -6,6 +6,7 @@ import type YoutubeAPI from '../services/youtube-api.js';
 import Config from '../services/config.js';
 import ListeningSession from '../services/listening-session.js';
 import SessionHistoryStore from '../services/session-history-store.js';
+import TrackResolutionCache from '../services/track-resolution-cache.js';
 
 @injectable()
 export default class {
@@ -17,7 +18,8 @@ export default class {
   constructor(@inject(TYPES.FileCache) fileCache: FileCacheProvider,
     @inject(TYPES.Services.YoutubeAPI) youtubeAPI: YoutubeAPI,
     @inject(TYPES.Config) config: Config,
-    @inject(TYPES.Services.SessionHistoryStore) private readonly sessionHistoryStore?: SessionHistoryStore) {
+    @inject(TYPES.Services.SessionHistoryStore) @optional() private readonly sessionHistoryStore?: SessionHistoryStore,
+    @inject(TYPES.Services.TrackResolutionCache) @optional() private readonly trackResolutionCache?: TrackResolutionCache) {
     this.guildPlayers = new Map();
     this.fileCache = fileCache;
     this.youtubeAPI = youtubeAPI;
@@ -35,6 +37,11 @@ export default class {
         this.config.PLAYING_MESSAGE_UPDATE_INTERVAL_SECONDS,
         this.sessionHistoryStore ? new ListeningSession(guildId, this.sessionHistoryStore) : undefined,
       );
+
+      if (this.trackResolutionCache) {
+        const cache = this.trackResolutionCache;
+        player.setUnavailableYouTubeHandler?.(async youtubeUrl => cache.evictByYouTubeUrl(youtubeUrl));
+      }
 
       this.guildPlayers.set(guildId, player);
     }

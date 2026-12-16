@@ -34,6 +34,11 @@ export interface SoundCloudMetadata {
   readonly entries?: ReadonlyArray<SoundCloudMetadata | null>;
 }
 
+export interface YouTubeMetadata extends SoundCloudMetadata {
+  readonly is_live?: boolean;
+  readonly live_status?: string;
+}
+
 export interface YtDlpMediaSource {
   readonly url: string;
   readonly headers: Record<string, string>;
@@ -396,6 +401,10 @@ const toMediaSource = (response: YtDlpResponse): YtDlpMediaSource => {
 
 export const getYouTubeMediaSource = async (videoIdOrUrl: string): Promise<YtDlpMediaSource> => (
   toMediaSource(await extractMedia(toYouTubeWatchUrl(videoIdOrUrl)))
+);
+
+export const getYouTubeMetadata = async (videoIdOrUrl: string): Promise<YouTubeMetadata> => (
+  extractMedia(toYouTubeWatchUrl(videoIdOrUrl))
 );
 
 export const getSoundCloudMetadata = async (url: string, playlistLimit: number): Promise<SoundCloudMetadata> => (

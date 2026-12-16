@@ -17,6 +17,8 @@ import registerCommandsOnGuild from './utils/register-commands-on-guild.js';
 import {BOT_INVITE_PERMISSIONS} from './utils/constants.js';
 import type SessionPlayer from './services/session-player.js';
 import {SESSION_BUTTON_PREFIX} from './utils/build-session-message.js';
+import {getGuildSettings} from './utils/get-guild-settings.js';
+import {DEFAULT_PLAY_COMMAND_NAME, resolvePlayCommandName} from './utils/play-command-name.js';
 
 const sanitizeErrorDetail = (error: unknown) => {
   const message = error instanceof Error ? error.message : String(error);
@@ -76,14 +78,17 @@ export default class {
       }
     }
 
-    this.commandsByName.get('help')?.setCommands?.([...this.commandsByName.values()]);
+    const allCommands = [...this.commandsByName.values()];
+    this.commandsByName.get('help')?.setCommands?.(allCommands);
+    this.commandsByName.get('config')?.setCommands?.(allCommands);
 
     // Register event handlers
     // eslint-disable-next-line complexity
     this.client.on('interactionCreate', async interaction => {
       try {
         if (interaction.isCommand()) {
-          const command = this.commandsByName.get(interaction.commandName);
+          const guildId = interaction.guildId ?? interaction.guild?.id ?? null;
+          const command = await this.resolveCommand(interaction.commandName, guildId);
 
           if (!command || !interaction.isChatInputCommand()) {
             return;
@@ -119,7 +124,8 @@ export default class {
             await command.handleButtonInteraction(interaction);
           }
         } else if (interaction.isAutocomplete()) {
-          const command = this.commandsByName.get(interaction.commandName);
+          const guildId = interaction.guildId ?? interaction.guild?.id ?? null;
+          const command = await this.resolveCommand(interaction.commandName, guildId);
 
           if (!command) {
             return;
@@ -190,11 +196,13 @@ export default class {
 
         await Promise.all([
           ...this.client.guilds.cache.map(async guild => {
+            const settings = await getGuildSettings(guild.id);
             await registerCommandsOnGuild({
               rest,
               guildId: guild.id,
               applicationId: this.client.user!.id,
               commands: this.commandsByName.map(c => c.slashCommand),
+              playCommandName: settings.playCommandName,
             });
           }),
           // Remove commands registered on bot (if they exist)
@@ -216,5 +224,26 @@ export default class {
     // Discord reuses login presence when a reconnect requires a new Identify.
     this.client.options.presence = presence;
     await this.client.login();
+  }
+
+  private async resolveCommand(commandName: string, guildId: string | null): Promise<Command | undefined> {
+    const directMatch = this.commandsByName.get(commandName);
+    if (directMatch && (commandName !== DEFAULT_PLAY_COMMAND_NAME || this.shouldRegisterCommandsOnBot || !guildId)) {
+      return directMatch;
+    }
+
+    if (this.shouldRegisterCommandsOnBot || !guildId) {
+      return undefined;
+    }
+
+    const playCommand = this.commandsByName.get(DEFAULT_PLAY_COMMAND_NAME);
+    if (!playCommand) {
+      return undefined;
+    }
+
+    const settings = await getGuildSettings(guildId);
+    const playCommandName = resolvePlayCommandName(settings.playCommandName);
+
+    return commandName === playCommandName ? playCommand : undefined;
   }
 }

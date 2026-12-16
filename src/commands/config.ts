@@ -1,9 +1,18 @@
 import {SlashCommandBuilder} from '@discordjs/builders';
-import {ChatInputCommandInteraction, EmbedBuilder, PermissionFlagsBits} from 'discord.js';
-import {injectable} from 'inversify';
+import {REST} from '@discordjs/rest';
+import {ChatInputCommandInteraction, Client, EmbedBuilder, PermissionFlagsBits} from 'discord.js';
+import {inject, injectable, optional} from 'inversify';
+import BotConfig from '../services/config.js';
+import {TYPES} from '../types.js';
 import {prisma} from '../utils/db.js';
 import Command from './index.js';
 import {getGuildSettings} from '../utils/get-guild-settings.js';
+import {
+  MAX_PLAY_COMMAND_NAME_LENGTH,
+  resolvePlayCommandName,
+  validatePlayCommandName,
+} from '../utils/play-command-name.js';
+import registerCommandsOnGuild from '../utils/register-commands-on-guild.js';
 
 @injectable()
 export default class implements Command {
@@ -75,8 +84,33 @@ export default class implements Command {
         .setMaxValue(30)
         .setRequired(true)))
     .addSubcommand(subcommand => subcommand
+      .setName('set-play-command')
+      .setDescription('set the slash command name used to play music (default: play)')
+      .addStringOption(option => option
+        .setName('name')
+        .setDescription('command name without slash (1-32 lowercase letters, numbers, - or _)')
+        .setMinLength(1)
+        .setMaxLength(MAX_PLAY_COMMAND_NAME_LENGTH)
+        .setRequired(true)))
+    .addSubcommand(subcommand => subcommand
       .setName('get')
       .setDescription('show all settings'));
+
+  private readonly botConfig?: BotConfig;
+  private readonly client?: Client;
+  private commands: Command[] = [];
+
+  constructor(
+    @inject(TYPES.Config) @optional() botConfig?: BotConfig,
+    @inject(TYPES.Client) @optional() client?: Client,
+  ) {
+    this.botConfig = botConfig;
+    this.client = client;
+  }
+
+  public setCommands(commands: Command[]) {
+    this.commands = commands;
+  }
 
   async execute(interaction: ChatInputCommandInteraction) {
     // Ensure guild settings exist before trying to update
@@ -223,6 +257,12 @@ export default class implements Command {
         break;
       }
 
+      case 'set-play-command': {
+        await this.handleSetPlayCommand(interaction);
+
+        break;
+      }
+
       case 'get': {
         const embed = new EmbedBuilder().setTitle('Config');
 
@@ -239,6 +279,7 @@ export default class implements Command {
           'Default queue page size': config.defaultQueuePageSize,
           'Reduce volume when people speak': config.turnDownVolumeWhenPeopleSpeak ? 'yes' : 'no',
           'Reduce volume when people speak target': config.turnDownVolumeWhenPeopleSpeakTarget,
+          'Play command': `/${resolvePlayCommandName(config.playCommandName)}`,
         };
 
         let description = '';
@@ -256,5 +297,46 @@ export default class implements Command {
       default:
         throw new Error('unknown subcommand');
     }
+  }
+
+  private async handleSetPlayCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    if (this.botConfig?.REGISTER_COMMANDS_ON_BOT) {
+      throw new Error('cannot change the play command per server when REGISTER_COMMANDS_ON_BOT is enabled');
+    }
+
+    const existingCommandNames = this.commands
+      .map(command => command.slashCommand.name)
+      .filter((name): name is string => Boolean(name));
+
+    const playCommandName = validatePlayCommandName(
+      interaction.options.getString('name')!,
+      existingCommandNames,
+    );
+
+    if (!this.botConfig || !this.client?.user || this.commands.length === 0) {
+      throw new Error('bot is not ready to update slash commands');
+    }
+
+    await interaction.deferReply();
+
+    const rest = new REST({version: '10'}).setToken(this.botConfig.DISCORD_TOKEN);
+    await registerCommandsOnGuild({
+      rest,
+      applicationId: this.client.user.id,
+      guildId: interaction.guild!.id,
+      commands: this.commands.map(command => command.slashCommand),
+      playCommandName,
+    });
+
+    await prisma.setting.update({
+      where: {
+        guildId: interaction.guild!.id,
+      },
+      data: {
+        playCommandName,
+      },
+    });
+
+    await interaction.editReply(`👍 play command updated to \`/${playCommandName}\``);
   }
 }

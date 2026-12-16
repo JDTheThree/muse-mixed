@@ -303,8 +303,10 @@ describe('SQLite persistence', () => {
         finished_at: Date | null;
         migration_name: string;
       }>>('SELECT migration_name, finished_at FROM _prisma_migrations ORDER BY migration_name');
-      expect(appliedMigrations).toHaveLength(21);
+      expect(appliedMigrations).toHaveLength(23);
       expect(appliedMigrations.map(migration => migration.migration_name)).toContain('20261024170000_add_listening_sessions');
+      expect(appliedMigrations.map(migration => migration.migration_name)).toContain('20261216000000_add_play_command_name');
+      expect(appliedMigrations.map(migration => migration.migration_name)).toContain('20261216000100_add_local_track_caches');
       expect(appliedMigrations.every(({finished_at: finishedAt}) => finishedAt !== null)).toBe(true);
       expect(appliedMigrations.map(({migration_name: name}) => name))
         .toContain('20220101155430_migrate_from_sequelize');
@@ -337,7 +339,7 @@ describe('SQLite persistence', () => {
       const expiresAt = new Date('2026-07-12T13:00:00.000Z');
 
       await firstClient.setting.create({
-        data: {guildId: 'persistent-guild', playlistLimit: 37},
+        data: {guildId: 'persistent-guild', playlistLimit: 37, playCommandName: 'jam'},
       });
       await firstClient.favoriteQuery.create({
         data: {
@@ -353,6 +355,26 @@ describe('SQLite persistence', () => {
       await firstClient.keyValueCache.create({
         data: {expiresAt, key: 'persistent-key', value: JSON.stringify({answer: 42})},
       });
+      await firstClient.spotifyLinkCache.create({
+        data: {
+          spotifyUrl: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+          youtubeUrl: 'dQw4w9WgXcQ',
+          title: 'Never Gonna Give You Up',
+          artist: 'Rick Astley',
+          length: 213,
+          thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        },
+      });
+      await firstClient.keywordLinkCache.create({
+        data: {
+          keyword: 'rick astley never gonna give you up',
+          youtubeUrl: 'dQw4w9WgXcQ',
+          title: 'Never Gonna Give You Up',
+          artist: 'Rick Astley',
+          length: 213,
+          thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        },
+      });
       await firstClient.$disconnect();
       firstClient = undefined;
 
@@ -361,7 +383,11 @@ describe('SQLite persistence', () => {
       });
 
       await expect(reopenedClient.setting.findUnique({where: {guildId: 'persistent-guild'}}))
-        .resolves.toEqual(expect.objectContaining({guildId: 'persistent-guild', playlistLimit: 37}));
+        .resolves.toEqual(expect.objectContaining({
+          guildId: 'persistent-guild',
+          playlistLimit: 37,
+          playCommandName: 'jam',
+        }));
       await expect(reopenedClient.favoriteQuery.findUnique({
         where: {guildId_name: {guildId: 'persistent-guild', name: 'persistent-favorite'}},
       })).resolves.toEqual(expect.objectContaining({
@@ -372,6 +398,12 @@ describe('SQLite persistence', () => {
         .resolves.toEqual(expect.objectContaining({accessedAt, bytes: 1234}));
       await expect(reopenedClient.keyValueCache.findUnique({where: {key: 'persistent-key'}}))
         .resolves.toEqual(expect.objectContaining({expiresAt, value: JSON.stringify({answer: 42})}));
+      await expect(reopenedClient.spotifyLinkCache.findUnique({
+        where: {spotifyUrl: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT'},
+      })).resolves.toEqual(expect.objectContaining({youtubeUrl: 'dQw4w9WgXcQ', title: 'Never Gonna Give You Up'}));
+      await expect(reopenedClient.keywordLinkCache.findUnique({
+        where: {keyword: 'rick astley never gonna give you up'},
+      })).resolves.toEqual(expect.objectContaining({youtubeUrl: 'dQw4w9WgXcQ', artist: 'Rick Astley'}));
 
       process.env.DATABASE_URL = databaseUrl;
       vi.doMock('../src/utils/get-guild-settings.js', () => ({

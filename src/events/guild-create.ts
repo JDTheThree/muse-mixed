@@ -21,7 +21,7 @@ export async function createGuildSettings(guildId: string): Promise<Setting> {
 }
 
 export default async (guild: Guild): Promise<void> => {
-  await createGuildSettings(guild.id);
+  const settings = await createGuildSettings(guild.id);
 
   const config = container.get<Config>(TYPES.Config);
 
@@ -36,6 +36,7 @@ export default async (guild: Guild): Promise<void> => {
       applicationId: client.user!.id,
       guildId: guild.id,
       commands: container.getAll<Command>(TYPES.Command).map(command => command.slashCommand),
+      playCommandName: settings.playCommandName,
     });
   }
 

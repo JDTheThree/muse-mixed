@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => {
     restPut: vi.fn(),
     restSetToken: vi.fn(),
     sessionPlayer: {prepareRecovery: vi.fn(), recover: vi.fn(), handleButton: vi.fn()},
+    settingFindUnique: vi.fn(),
     settingUpsert: vi.fn(),
     spinner,
     voiceStateHandler: vi.fn(),
@@ -61,7 +62,10 @@ vi.mock('../src/inversify.config.js', () => ({
 
 vi.mock('../src/utils/db.js', () => ({
   prisma: {
-    setting: {upsert: mocks.settingUpsert},
+    setting: {
+      findUnique: mocks.settingFindUnique,
+      upsert: mocks.settingUpsert,
+    },
   },
 }));
 
@@ -257,7 +261,11 @@ beforeEach(() => {
   mocks.sessionPlayer.recover.mockResolvedValue(undefined);
   mocks.login.mockResolvedValue(undefined);
   mocks.restPut.mockResolvedValue(undefined);
-  mocks.settingUpsert.mockResolvedValue({guildId: 'guild-new'});
+  mocks.settingFindUnique.mockImplementation(async ({where: {guildId}}: {where: {guildId: string}}) => ({
+    guildId,
+    playCommandName: 'play',
+  }));
+  mocks.settingUpsert.mockResolvedValue({guildId: 'guild-new', playCommandName: 'play'});
   mocks.spinner.text = '';
   mocks.spinner.start.mockReturnValue(mocks.spinner);
   mocks.playerConstructions.splice(0);
@@ -343,6 +351,23 @@ describe('Discord command registration and ready lifecycle', () => {
     expect(mocks.restPut).toHaveBeenCalledWith('/applications/application-id/commands', {body: []});
   });
 
+  it('registers each guild with its configured play command name without mutating the shared command', async () => {
+    mocks.settingFindUnique.mockImplementation(async ({where: {guildId}}: {where: {guildId: string}}) => ({
+      guildId,
+      playCommandName: guildId === 'guild-a' ? 'jam' : 'play',
+    }));
+    const commands = makeCommandSet();
+    const {handlers} = await registerBot(false, commands, ['guild-a', 'guild-b']);
+
+    await invoke(handlers, 'ready');
+
+    const defaultBody = commands.map(command => command.slashCommand.toJSON());
+    const guildABody = defaultBody.map(command => command.name === 'play' ? {...command, name: 'jam'} : command);
+    expect(mocks.restPut).toHaveBeenCalledWith('/applications/application-id/guilds/guild-a/commands', {body: guildABody});
+    expect(mocks.restPut).toHaveBeenCalledWith('/applications/application-id/guilds/guild-b/commands', {body: defaultBody});
+    expect(commands.find(command => command.slashCommand.name === 'play')?.slashCommand.name).toBe('play');
+  });
+
   it('applies configured presence and reports dependency diagnostics plus the invite link', async () => {
     const {handlers, setPresence} = await registerBot(true);
 
@@ -426,6 +451,27 @@ describe('guild onboarding', () => {
     });
     expect(guild.fetchOwner).toHaveBeenCalledOnce();
     expect(ownerSend).toHaveBeenCalledWith(expect.stringContaining('https://github.com/museofficial/muse/wiki/Configuring-Bot-Permissions'));
+  });
+
+  it('registers a re-invited guild with its persisted custom play command name', async () => {
+    mocks.settingUpsert.mockResolvedValueOnce({guildId: 'guild-returning', playCommandName: 'jam'});
+    const commands = makeCommandSet();
+    const {handlers} = await registerBot(false, commands);
+    const ownerSend = vi.fn().mockResolvedValue(undefined);
+    const guild = {
+      fetchOwner: vi.fn().mockResolvedValue({send: ownerSend}),
+      id: 'guild-returning',
+    };
+
+    await invoke(handlers, 'guildCreate', guild);
+
+    const expectedBody = commands.map(command => {
+      const json = command.slashCommand.toJSON();
+      return json.name === 'play' ? {...json, name: 'jam'} : json;
+    });
+    expect(mocks.restPut).toHaveBeenCalledWith('/applications/application-id/guilds/guild-returning/commands', {
+      body: expectedBody,
+    });
   });
 
   it('skips guild command registration in global mode but still initializes and welcomes', async () => {
@@ -610,6 +656,71 @@ describe('interaction boundaries', () => {
 
     expect(interaction.editReply).toHaveBeenCalledWith('🚫 ope: command failure');
     expect(interaction.reply).not.toHaveBeenCalled();
+  });
+
+  it('routes a guild custom play command and autocomplete to Play and ignores /play for that guild', async () => {
+    mocks.settingFindUnique.mockResolvedValue({guildId: 'guild-custom', playCommandName: 'jam'});
+    const playCommand = makeCommand('play', {
+      requiresVC: true,
+      handleAutocompleteInteraction: vi.fn().mockResolvedValue(undefined),
+    });
+    const {handlers} = await registerBot(false, [playCommand]);
+    const members = new Collection([['member-id', {id: 'member-id'}]]);
+    const guild = {
+      id: 'guild-custom',
+      channels: {
+        cache: new Collection([['voice-id', {members, type: ChannelType.GuildVoice}]]),
+      },
+    };
+
+    const customCommand = makeInteraction('jam', {guild, guildId: 'guild-custom'});
+    await invoke(handlers, 'interactionCreate', customCommand);
+    expect(playCommand.execute).toHaveBeenCalledExactlyOnceWith(customCommand);
+
+    const customOutsideVoice = makeInteraction('jam', {guildId: 'guild-custom'});
+    await invoke(handlers, 'interactionCreate', customOutsideVoice);
+    expect(customOutsideVoice.reply).toHaveBeenCalledWith({
+      content: '🚫 ope: gotta be in a voice channel',
+      ephemeral: true,
+    });
+
+    const customAutocomplete = makeInteraction('jam', {
+      guild,
+      guildId: 'guild-custom',
+      isCommand: () => false,
+      isChatInputCommand: () => false,
+      isAutocomplete: () => true,
+    });
+    await invoke(handlers, 'interactionCreate', customAutocomplete);
+    expect(playCommand.handleAutocompleteInteraction).toHaveBeenCalledExactlyOnceWith(customAutocomplete);
+
+    const stalePlay = makeInteraction('play', {guild, guildId: 'guild-custom'});
+    await invoke(handlers, 'interactionCreate', stalePlay);
+    expect(playCommand.execute).toHaveBeenCalledOnce();
+  });
+
+  it('isolates custom play command names across different guilds', async () => {
+    mocks.settingFindUnique.mockImplementation(async ({where: {guildId}}: {where: {guildId: string}}) => ({
+      guildId,
+      playCommandName: guildId === 'guild-a' ? 'jam' : 'play',
+    }));
+    const playCommand = makeCommand('play');
+    const {handlers} = await registerBot(false, [playCommand]);
+
+    const guildA = {id: 'guild-a', channels: {cache: new Collection()}};
+    const guildB = {id: 'guild-b', channels: {cache: new Collection()}};
+
+    const jamInA = makeInteraction('jam', {guild: guildA, guildId: 'guild-a'});
+    const jamInB = makeInteraction('jam', {guild: guildB, guildId: 'guild-b'});
+    const playInB = makeInteraction('play', {guild: guildB, guildId: 'guild-b'});
+
+    await invoke(handlers, 'interactionCreate', jamInA);
+    await invoke(handlers, 'interactionCreate', jamInB);
+    await invoke(handlers, 'interactionCreate', playInB);
+
+    expect(playCommand.execute).toHaveBeenCalledTimes(2);
+    expect(playCommand.execute).toHaveBeenNthCalledWith(1, jamInA);
+    expect(playCommand.execute).toHaveBeenNthCalledWith(2, playInB);
   });
 });
 

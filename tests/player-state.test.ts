@@ -1098,6 +1098,34 @@ describe('Player age-restricted fallback preservation', () => {
     expect(readyPlayer.getStream).toHaveBeenCalledOnce();
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it('invokes unavailableYouTubeHandler for unavailable YouTube tracks but not SoundCloud tracks', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const {getStream, player} = makeReadyPlayer();
+    const onUnavailable = vi.fn().mockResolvedValue(undefined);
+    player.setUnavailableYouTubeHandler(onUnavailable);
+
+    const deadYouTube = makeSong('Dead YouTube', {url: 'deadVideo11', source: MediaSource.Youtube});
+    const deadSoundCloud = makeSong('Dead SoundCloud', {
+      url: 'https://soundcloud.com/artist/removed',
+      source: MediaSource.SoundCloud,
+    });
+    const playable = makeSong('Playable', {url: 'goodVideo11', source: MediaSource.Youtube});
+    player.add(deadYouTube);
+    player.add(deadSoundCloud);
+    player.add(playable);
+
+    getStream
+      .mockRejectedValueOnce(new YtDlpMediaUnavailableError('Video unavailable'))
+      .mockRejectedValueOnce(new YtDlpMediaUnavailableError('This track is not available'))
+      .mockResolvedValueOnce(makeTrackedStream().stream);
+
+    await player.play();
+
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith('deadVideo11');
+    expect(player.getCurrent()).toBe(playable);
+    expect(player.status).toBe(STATUS.PLAYING);
+  });
 });
 
 describe('graphical progress bar', () => {

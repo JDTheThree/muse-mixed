@@ -10,6 +10,7 @@ import {QueuedPlaylist} from './player.js';
 export interface SpotifyTrack {
   name: string;
   artist: string;
+  durationMs?: number;
 }
 
 @injectable()

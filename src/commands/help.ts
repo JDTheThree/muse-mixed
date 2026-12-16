@@ -1,7 +1,11 @@
 import {ChatInputCommandInteraction} from 'discord.js';
-import {injectable} from 'inversify';
+import {inject, injectable, optional} from 'inversify';
 import Command from './index.js';
 import {SlashCommandBuilder} from '@discordjs/builders';
+import Config from '../services/config.js';
+import {TYPES} from '../types.js';
+import {getGuildSettings} from '../utils/get-guild-settings.js';
+import {DEFAULT_PLAY_COMMAND_NAME, resolvePlayCommandName} from '../utils/play-command-name.js';
 
 @injectable()
 export default class implements Command {
@@ -9,20 +13,36 @@ export default class implements Command {
     .setName('help')
     .setDescription('shows all available commands');
 
+  private readonly config?: Config;
   private commands: Command[] = [];
+
+  constructor(@inject(TYPES.Config) @optional() config?: Config) {
+    this.config = config;
+  }
 
   public setCommands(commands: Command[]) {
     this.commands = commands;
   }
 
   public async execute(interaction: ChatInputCommandInteraction): Promise<void> {
+    let playCommandName = DEFAULT_PLAY_COMMAND_NAME;
+    if (!this.config?.REGISTER_COMMANDS_ON_BOT && interaction.guild) {
+      const settings = await getGuildSettings(interaction.guild.id);
+      playCommandName = resolvePlayCommandName(settings.playCommandName);
+    }
+
     const commandList = this.commands
-      .map(c => `**/${c.slashCommand.name ?? ''}** — ${c.slashCommand.description ?? ''}`)
+      .map(c => {
+        const name = c.slashCommand.name === DEFAULT_PLAY_COMMAND_NAME
+          ? playCommandName
+          : c.slashCommand.name ?? '';
+        return `**/${name}** — ${c.slashCommand.description ?? ''}`;
+      })
       .join('\n');
 
     const usage = [
       '**Listening sessions**',
-      'Add music with `/play`. Your confirmation is private; the shared card shows playback and controls.',
+      `Add music with \`/${playCommandName}\`. Your confirmation is private; the shared card shows playback and controls.`,
       'When the queue ends, the card keeps the songs that played. Use **View full history** for the complete list.',
       '',
       '**Favorites**',

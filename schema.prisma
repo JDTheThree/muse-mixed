@@ -23,6 +23,34 @@ model KeyValueCache {
   updatedAt DateTime @updatedAt
 }
 
+model SpotifyLinkCache {
+  spotifyUrl   String   @id
+  youtubeUrl   String
+  title        String
+  artist       String
+  length       Float
+  thumbnailUrl String?
+  isLive       Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([youtubeUrl])
+}
+
+model KeywordLinkCache {
+  keyword      String   @id
+  youtubeUrl   String
+  title        String
+  artist       String
+  length       Float
+  thumbnailUrl String?
+  isLive       Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([youtubeUrl])
+}
+
 model Setting {
   guildId                             String   @id
   playlistLimit                       Int      @default(50)
@@ -34,6 +62,7 @@ model Setting {
   defaultQueuePageSize                Int      @default(10)
   turnDownVolumeWhenPeopleSpeak       Boolean  @default(false)
   turnDownVolumeWhenPeopleSpeakTarget Int      @default(20)
+  playCommandName                     String   @default("play")
   createdAt                           DateTime @default(now())
   updatedAt                           DateTime @updatedAt
 }

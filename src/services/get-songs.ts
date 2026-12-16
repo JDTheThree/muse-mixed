@@ -1,22 +1,46 @@
 import {inject, injectable, optional} from 'inversify';
-import * as spotifyURI from 'spotify-uri';
+import shuffle from 'array-shuffle';
+import getYouTubeID from 'get-youtube-id';
 import {SongMetadata, QueuedPlaylist, MediaSource} from './player.js';
 import {TYPES} from '../types.js';
 import ffmpeg from 'fluent-ffmpeg';
 import YoutubeAPI from './youtube-api.js';
 import SpotifyAPI, {SpotifyTrack} from './spotify-api.js';
+import KeyValueCacheProvider from './key-value-cache.js';
+import TrackResolutionCache from './track-resolution-cache.js';
 import {URL} from 'node:url';
-import {getSoundCloudMetadata, YtDlpMediaUnavailableError} from '../utils/yt-dlp.js';
+import {getSoundCloudMetadata, getYouTubeMetadata, YtDlpMediaUnavailableError} from '../utils/yt-dlp.js';
+import {ONE_HOUR_IN_SECONDS} from '../utils/constants.js';
+import debug from '../utils/debug.js';
+import {
+  fetchSpotifyEmbed,
+  formatSpotifySearchQuery,
+  hasOdesliApiKey,
+  OdesliResolution,
+  ParsedSpotifyUrl,
+  parseSpotifyUrl,
+  resolveOdesliTrack,
+  searchYouTubeMusicSong,
+} from '../utils/spotify-links.js';
 import pLimit from 'p-limit';
 
 @injectable()
 export default class {
   private readonly youtubeAPI: YoutubeAPI;
   private readonly spotifyAPI?: SpotifyAPI;
+  private readonly cache?: KeyValueCacheProvider;
+  private readonly trackResolutionCache?: TrackResolutionCache;
 
-  constructor(@inject(TYPES.Services.YoutubeAPI) youtubeAPI: YoutubeAPI, @inject(TYPES.Services.SpotifyAPI) @optional() spotifyAPI?: SpotifyAPI) {
+  constructor(
+    @inject(TYPES.Services.YoutubeAPI) youtubeAPI: YoutubeAPI,
+    @inject(TYPES.Services.SpotifyAPI) @optional() spotifyAPI?: SpotifyAPI,
+    @inject(TYPES.KeyValueCache) @optional() cache?: KeyValueCacheProvider,
+    @inject(TYPES.Services.TrackResolutionCache) @optional() trackResolutionCache?: TrackResolutionCache,
+  ) {
     this.youtubeAPI = youtubeAPI;
     this.spotifyAPI = spotifyAPI;
+    this.cache = cache;
+    this.trackResolutionCache = trackResolutionCache;
   }
 
   async getSongs(query: string, playlistLimit: number, shouldSplitChapters: boolean): Promise<[SongMetadata[], string]> {
@@ -72,10 +96,6 @@ export default class {
     } else if (['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com', 'snd.sc'].includes(url.host)) {
       newSongs.push(...await this.soundCloudSource(url.href, playlistLimit));
     } else if (url.protocol === 'spotify:' || url.host === 'open.spotify.com') {
-      if (this.spotifyAPI === undefined) {
-        throw new Error('Spotify is not enabled!');
-      }
-
       const [convertedSongs, nSongsNotFound, totalSongs] = await this.spotifySource(query, playlistLimit, shouldSplitChapters);
 
       if (totalSongs > playlistLimit) {
@@ -108,8 +128,42 @@ export default class {
     return [newSongs, extraMsg];
   }
 
+  private async resolveCachedTrack(
+    cached: SongMetadata,
+    shouldSplitChapters: boolean,
+  ): Promise<SongMetadata[] | null> {
+    if (!shouldSplitChapters) {
+      return [cached];
+    }
+
+    try {
+      const songs = await this.youtubeAPI.getVideo(cached.url, true);
+      if (songs.length > 0) {
+        return songs;
+      }
+    } catch (error: unknown) {
+      debug('Cached YouTube video %s unavailable during chapter lookup: %O', cached.url, error);
+    }
+
+    await this.trackResolutionCache?.evictByYouTubeUrl(cached.url);
+    return null;
+  }
+
   private async youtubeVideoSearch(query: string, shouldSplitChapters: boolean): Promise<SongMetadata[]> {
-    return this.youtubeAPI.search(query, shouldSplitChapters);
+    const cached = await this.trackResolutionCache?.getKeywordTrack(query);
+    if (cached) {
+      const resolved = await this.resolveCachedTrack(cached, shouldSplitChapters);
+      if (resolved) {
+        return resolved;
+      }
+    }
+
+    const songs = await this.youtubeAPI.search(query, shouldSplitChapters);
+    if (!shouldSplitChapters && songs.length === 1) {
+      await this.trackResolutionCache?.setKeywordTrack(query, songs[0]);
+    }
+
+    return songs;
   }
 
   private async youtubeVideo(url: string, shouldSplitChapters: boolean): Promise<SongMetadata[]> {
@@ -121,35 +175,184 @@ export default class {
   }
 
   private async spotifySource(url: string, playlistLimit: number, shouldSplitChapters: boolean): Promise<[SongMetadata[], number, number]> {
-    if (this.spotifyAPI === undefined) {
+    const parsed = parseSpotifyUrl(url);
+    if (!parsed) {
       return [[], 0, 0];
     }
 
-    const parsed = spotifyURI.parse(url);
+    if (parsed.type === 'track') {
+      return this.resolveSpotifyTrack(url, parsed, shouldSplitChapters);
+    }
 
-    switch (parsed.type) {
+    return this.resolveSpotifyCollection(url, {...parsed, type: parsed.type}, playlistLimit, shouldSplitChapters);
+  }
+
+  private async lookupOdesliTrack(canonicalUrl: string): Promise<OdesliResolution | null> {
+    if (!hasOdesliApiKey()) {
+      return null;
+    }
+
+    try {
+      if (this.cache) {
+        return await this.cache.wrap(
+          resolveOdesliTrack,
+          canonicalUrl,
+          {
+            expiresIn: ONE_HOUR_IN_SECONDS,
+            key: `odesli:${canonicalUrl}`,
+          },
+        );
+      }
+
+      return await resolveOdesliTrack(canonicalUrl);
+    } catch (error: unknown) {
+      debug('Odesli lookup failed for %s: %O', canonicalUrl, error);
+      return null;
+    }
+  }
+
+  private async resolveYouTubeMusicTrack(
+    youtubeMusicUrl: string,
+    shouldSplitChapters: boolean,
+    odesli: OdesliResolution,
+  ): Promise<SongMetadata[]> {
+    try {
+      const songs = await this.youtubeAPI.getVideo(youtubeMusicUrl, shouldSplitChapters);
+      if (songs.length > 0) {
+        return songs;
+      }
+    } catch (error: unknown) {
+      debug('YouTube API lookup failed for Odesli URL %s: %O', youtubeMusicUrl, error);
+    }
+
+    try {
+      const metadata = await getYouTubeMetadata(youtubeMusicUrl);
+      const title = metadata.title ?? odesli.title;
+      if (!title) {
+        return [];
+      }
+
+      return [{
+        url: getYouTubeID(youtubeMusicUrl) ?? youtubeMusicUrl,
+        source: MediaSource.Youtube,
+        isLive: Boolean(metadata.is_live ?? (metadata.live_status === 'is_live')),
+        title,
+        artist: metadata.artist ?? metadata.uploader ?? odesli.artist ?? 'YouTube Music',
+        length: Math.max(0, metadata.duration ?? 0),
+        offset: 0,
+        playlist: null,
+        thumbnailUrl: metadata.thumbnail ?? odesli.thumbnailUrl ?? null,
+      }];
+    } catch (error: unknown) {
+      debug('yt-dlp metadata lookup failed for Odesli URL %s: %O', youtubeMusicUrl, error);
+      return [];
+    }
+  }
+
+  private async resolveSpotifyTrack(
+    originalUrl: string,
+    parsed: ParsedSpotifyUrl,
+    shouldSplitChapters: boolean,
+  ): Promise<[SongMetadata[], number, number]> {
+    const cached = await this.trackResolutionCache?.getSpotifyTrack(parsed.canonicalUrl);
+    if (cached) {
+      const resolved = await this.resolveCachedTrack(cached, shouldSplitChapters);
+      if (resolved) {
+        return [resolved, 0, 1];
+      }
+    }
+
+    const odesli = await this.lookupOdesliTrack(parsed.canonicalUrl);
+    if (odesli?.youtubeMusicUrl) {
+      const directSongs = await this.resolveYouTubeMusicTrack(
+        odesli.youtubeMusicUrl,
+        shouldSplitChapters,
+        odesli,
+      );
+      if (directSongs.length > 0) {
+        if (!shouldSplitChapters && directSongs.length === 1) {
+          await this.trackResolutionCache?.setSpotifyTrack(parsed.canonicalUrl, directSongs[0]);
+        }
+
+        return [directSongs, 0, 1];
+      }
+    }
+
+    let tracks: SpotifyTrack[];
+    try {
+      ({tracks} = await fetchSpotifyEmbed(parsed));
+    } catch (embedError: unknown) {
+      if (this.spotifyAPI) {
+        tracks = [await this.spotifyAPI.getTrack(originalUrl)];
+      } else if (odesli?.title) {
+        tracks = [{name: odesli.title, artist: odesli.artist ?? ''}];
+      } else {
+        throw embedError;
+      }
+    }
+
+    const [songs, nSongsNotFound, totalSongs] = await this.spotifyToYouTube(tracks, shouldSplitChapters);
+    if (!shouldSplitChapters && songs.length === 1) {
+      await this.trackResolutionCache?.setSpotifyTrack(parsed.canonicalUrl, songs[0]);
+    }
+
+    return [songs, nSongsNotFound, totalSongs];
+  }
+
+  private async resolveSpotifyCollection(
+    originalUrl: string,
+    parsed: ParsedSpotifyUrl & {type: Exclude<ParsedSpotifyUrl['type'], 'track'>},
+    playlistLimit: number,
+    shouldSplitChapters: boolean,
+  ): Promise<[SongMetadata[], number, number]> {
+    let tracks: SpotifyTrack[];
+    let playlist: QueuedPlaylist | undefined;
+
+    try {
+      ({tracks, playlist} = await fetchSpotifyEmbed(parsed));
+    } catch (embedError: unknown) {
+      if (!this.spotifyAPI) {
+        throw embedError;
+      }
+
+      ({tracks, playlist} = await this.fallbackToSpotifyAPI(originalUrl, parsed.type, playlistLimit));
+    }
+
+    const totalSongs = tracks.length;
+    const sampledTracks = tracks.length > playlistLimit
+      ? shuffle(tracks).slice(0, playlistLimit)
+      : tracks;
+
+    return this.spotifyToYouTube(sampledTracks, shouldSplitChapters, playlist, totalSongs);
+  }
+
+  private async fallbackToSpotifyAPI(
+    originalUrl: string,
+    type: Exclude<ParsedSpotifyUrl['type'], 'track'>,
+    playlistLimit: number,
+  ): Promise<{tracks: SpotifyTrack[]; playlist?: QueuedPlaylist}> {
+    if (!this.spotifyAPI) {
+      return {tracks: []};
+    }
+
+    switch (type) {
       case 'album': {
-        const [tracks, playlist] = await this.spotifyAPI.getAlbum(url, playlistLimit);
-        return this.spotifyToYouTube(tracks, shouldSplitChapters, playlist);
+        const [tracks, playlist] = await this.spotifyAPI.getAlbum(originalUrl, playlistLimit);
+        return {tracks, playlist};
       }
 
       case 'playlist': {
-        const [tracks, playlist] = await this.spotifyAPI.getPlaylist(url, playlistLimit);
-        return this.spotifyToYouTube(tracks, shouldSplitChapters, playlist);
-      }
-
-      case 'track': {
-        const tracks = [await this.spotifyAPI.getTrack(url)];
-        return this.spotifyToYouTube(tracks, shouldSplitChapters);
+        const [tracks, playlist] = await this.spotifyAPI.getPlaylist(originalUrl, playlistLimit);
+        return {tracks, playlist};
       }
 
       case 'artist': {
-        const tracks = await this.spotifyAPI.getArtist(url, playlistLimit);
-        return this.spotifyToYouTube(tracks, shouldSplitChapters);
+        const tracks = await this.spotifyAPI.getArtist(originalUrl, playlistLimit);
+        return {tracks};
       }
 
       default: {
-        return [[], 0, 0];
+        return {tracks: []};
       }
     }
   }
@@ -225,8 +428,53 @@ export default class {
     return songs.flat();
   }
 
-  private async spotifyToYouTube(tracks: SpotifyTrack[], shouldSplitChapters: boolean, playlist?: QueuedPlaylist | undefined): Promise<[SongMetadata[], number, number]> {
-    const promisedResults = tracks.map(async track => this.youtubeAPI.search(`"${track.name}" "${track.artist}"`, shouldSplitChapters));
+  private async resolveSpotifyTrackToYouTube(
+    track: SpotifyTrack,
+    shouldSplitChapters: boolean,
+  ): Promise<SongMetadata[]> {
+    const searchQuery = formatSpotifySearchQuery(track);
+    const cached = await this.trackResolutionCache?.getKeywordTrack(searchQuery);
+    if (cached) {
+      const resolved = await this.resolveCachedTrack(cached, shouldSplitChapters);
+      if (resolved) {
+        return resolved;
+      }
+    }
+
+    try {
+      const ytmSong = await searchYouTubeMusicSong(searchQuery, track.durationMs);
+      if (ytmSong) {
+        if (shouldSplitChapters) {
+          try {
+            const splitSongs = await this.youtubeAPI.getVideo(ytmSong.url, true);
+            if (splitSongs.length > 0) {
+              return splitSongs;
+            }
+          } catch (error: unknown) {
+            debug('Chapter lookup failed for YouTube Music track %s: %O', ytmSong.url, error);
+          }
+
+          return [ytmSong];
+        }
+
+        await this.trackResolutionCache?.setKeywordTrack(searchQuery, ytmSong);
+        return [ytmSong];
+      }
+    } catch (error: unknown) {
+      debug('YouTube Music search failed for "%s": %O', searchQuery, error);
+    }
+
+    return this.youtubeVideoSearch(searchQuery, shouldSplitChapters);
+  }
+
+  private async spotifyToYouTube(
+    tracks: SpotifyTrack[],
+    shouldSplitChapters: boolean,
+    playlist?: QueuedPlaylist | undefined,
+    totalSongs = tracks.length,
+  ): Promise<[SongMetadata[], number, number]> {
+    const limit = pLimit(4);
+    const promisedResults = tracks.map(async track => limit(async () => this.resolveSpotifyTrackToYouTube(track, shouldSplitChapters)));
     const searchResults = await Promise.allSettled(promisedResults);
 
     let nSongsNotFound = 0;
@@ -251,6 +499,6 @@ export default class {
       return accum;
     }, []);
 
-    return [songs, nSongsNotFound, tracks.length];
+    return [songs, nSongsNotFound, totalSongs];
   }
 }

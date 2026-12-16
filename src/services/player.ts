@@ -148,6 +148,7 @@ export default class {
   private positionInSeconds = 0;
   private readonly fileCache: FileCacheProvider;
   private readonly ageRestrictedFallbackResolver?: AgeRestrictedFallbackResolver;
+  private unavailableYouTubeHandler?: (youtubeUrl: string) => Promise<void>;
   private disconnectTimer: NodeJS.Timeout | null = null;
   private prefetchedMedia?: {song: QueuedSong; fetchedAt: number; mediaSource: Promise<YtDlpMediaSource | null>};
 
@@ -173,6 +174,10 @@ export default class {
       queueEntryVersion: this.getCurrentQueueEntryId(),
       currentConnection: this.voiceConnection,
     }));
+  }
+
+  public setUnavailableYouTubeHandler(handler: (youtubeUrl: string) => Promise<void>): void {
+    this.unavailableYouTubeHandler = handler;
   }
 
   async connect(channel: VoiceChannel): Promise<void> {
@@ -974,6 +979,10 @@ export default class {
     if (error instanceof YtDlpMediaUnavailableError
       || error instanceof FfmpegMediaUnavailableError
       || isGone) {
+      if (playback.song.source === MediaSource.Youtube) {
+        await this.unavailableYouTubeHandler?.(playback.song.url);
+      }
+
       const detail = error instanceof Error ? error.message : 'media returned HTTP 410';
       console.warn(`Skipping unplayable track for guild ${this.guildId} (${getMediaIdentifierForLog(playback.song)}): ${detail}`);
       await this.advancePastUnplayableTrack();

@@ -15,6 +15,7 @@ import YoutubeAPI from './services/youtube-api.js';
 import SpotifyAPI from './services/spotify-api.js';
 import SessionHistoryStore from './services/session-history-store.js';
 import SessionPlayer from './services/session-player.js';
+import TrackResolutionCache from './services/track-resolution-cache.js';
 
 // Commands
 import Command from './commands/index.js';
@@ -68,6 +69,7 @@ container.bind<AddQueryToQueue>(TYPES.Services.AddQueryToQueue).to(AddQueryToQue
 container.bind<YoutubeAPI>(TYPES.Services.YoutubeAPI).to(YoutubeAPI).inSingletonScope();
 container.bind<SessionHistoryStore>(TYPES.Services.SessionHistoryStore).toConstantValue(new SessionHistoryStore());
 container.bind<SessionPlayer>(TYPES.Services.SessionPlayer).to(SessionPlayer).inSingletonScope();
+container.bind<TrackResolutionCache>(TYPES.Services.TrackResolutionCache).to(TrackResolutionCache).inSingletonScope();
 
 // Only instanciate spotify dependencies if the Spotify client ID and secret are set
 const config = container.get<ConfigProvider>(TYPES.Config);

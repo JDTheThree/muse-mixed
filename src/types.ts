@@ -16,5 +16,6 @@ export const TYPES = {
     SpotifyAPI: Symbol('SpotifyAPI'),
     SessionHistoryStore: Symbol('SessionHistoryStore'),
     SessionPlayer: Symbol('SessionPlayer'),
+    TrackResolutionCache: Symbol('TrackResolutionCache'),
   },
 };
