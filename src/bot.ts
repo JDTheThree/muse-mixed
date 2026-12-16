@@ -16,6 +16,7 @@ import {Routes} from 'discord-api-types/v10';
 import registerCommandsOnGuild from './utils/register-commands-on-guild.js';
 import {BOT_INVITE_PERMISSIONS} from './utils/constants.js';
 import type SessionPlayer from './services/session-player.js';
+import type WebDashboardServer from './web/server.js';
 import {SESSION_BUTTON_PREFIX} from './utils/build-session-message.js';
 import {getGuildSettings} from './utils/get-guild-settings.js';
 import {DEFAULT_PLAY_COMMAND_NAME, resolvePlayCommandName} from './utils/play-command-name.js';
@@ -214,6 +215,13 @@ export default class {
       this.client.user!.setPresence(presence);
 
       spinner.succeed(`Ready! Invite the bot with https://discordapp.com/oauth2/authorize?client_id=${this.client.user?.id ?? ''}&scope=bot%20applications.commands&permissions=${BOT_INVITE_PERMISSIONS}`);
+
+      if (process.env.WEB_ENABLED === 'true') {
+        const dashboardUrl = await container.get<WebDashboardServer>(TYPES.Services.WebDashboardServer).start();
+        if (dashboardUrl) {
+          console.log(`🌐 Web dashboard listening at ${dashboardUrl}`);
+        }
+      }
     });
 
     this.client.on('error', console.error);

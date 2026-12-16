@@ -1,4 +1,4 @@
-import {ChatInputCommandInteraction, GuildMember, GuildTextBasedChannel, escapeMarkdown} from 'discord.js';
+import {ChannelType, ChatInputCommandInteraction, Guild, GuildMember, GuildTextBasedChannel, VoiceChannel, escapeMarkdown} from 'discord.js';
 import {inject, injectable} from 'inversify';
 import shuffle from 'array-shuffle';
 import uniqueSongs from '../utils/unique-songs.js';
@@ -164,6 +164,103 @@ export default class AddQueryToQueue {
     if (publicationWarning) {
       await interaction.editReply({content: responseContent(publicationWarning), allowedMentions: {parse: []}});
     }
+  }
+
+  public async addFromWeb({
+    guild,
+    userId,
+    query,
+    addToFrontOfQueue = false,
+    shuffleAdditions = false,
+    shouldSplitChapters = false,
+    skipCurrentTrack = false,
+  }: {
+    guild: Guild;
+    userId: string;
+    query: string;
+    addToFrontOfQueue?: boolean;
+    shuffleAdditions?: boolean;
+    shouldSplitChapters?: boolean;
+    skipCurrentTrack?: boolean;
+  }): Promise<{addedCount: number; firstSongTitle: string; extraMessage: string}> {
+    const trimmedQuery = query.trim();
+    if (!trimmedQuery) {
+      throw new Error('query cannot be empty');
+    }
+
+    const targetVoiceChannel = this.findUserVoiceChannel(guild, userId);
+    if (!targetVoiceChannel) {
+      throw new Error('gotta be in a voice channel');
+    }
+
+    const guildId = guild.id;
+    const player = this.playerManager.get(guildId);
+    const currentQueueEntryId = player.getCurrentQueueEntryId();
+    const {playlistLimit} = await getGuildSettings(guildId);
+
+    let [newSongs, extraMsg] = await this.getSongs.getSongs(trimmedQuery, playlistLimit, shouldSplitChapters);
+    if (newSongs.length === 0) {
+      throw new Error('no songs found');
+    }
+
+    if (shuffleAdditions) {
+      newSongs = shuffle(uniqueSongs(newSongs));
+    }
+
+    if (this.config.ENABLE_SPONSORBLOCK) {
+      newSongs = await Promise.all(newSongs.map(this.skipNonMusicSegments.bind(this)));
+    }
+
+    const queuedSongs = newSongs.map(song => ({
+      ...song,
+      addedInChannelId: targetVoiceChannel.id,
+      requestedBy: userId,
+    }));
+
+    const needsConnection = player.voiceConnection === null;
+    if (needsConnection) {
+      const connection = player.connect(targetVoiceChannel);
+      player.prepareAudio(player.getCurrent() ?? queuedSongs[0]);
+      await connection;
+    } else {
+      await player.ensureVoiceConnectionReady({disconnectOnTimeout: true});
+    }
+
+    queuedSongs.forEach((song, index) => {
+      player.add(song, {immediate: addToFrontOfQueue, immediateOffset: index});
+    });
+
+    if (needsConnection || player.status === STATUS.IDLE) {
+      await player.play();
+    }
+
+    if (!player.getCurrent()) {
+      throw new Error('no playable songs found');
+    }
+
+    if (skipCurrentTrack && isSameQueueEntry(currentQueueEntryId, player.getCurrentQueueEntryId())) {
+      try {
+        await player.forward(1);
+      } catch (error: unknown) {
+        throw normalizeSkipError(error);
+      }
+    }
+
+    return {
+      addedCount: newSongs.length,
+      firstSongTitle: newSongs[0].title,
+      extraMessage: extraMsg,
+    };
+  }
+
+  private findUserVoiceChannel(guild: Guild, userId: string): VoiceChannel | null {
+    for (const channel of guild.channels.cache.values()) {
+      if (channel.type === ChannelType.GuildVoice && channel.members.has(userId)) {
+        return channel;
+      }
+    }
+
+    return null;
   }
 
   private async skipNonMusicSegments(song: SongMetadata) {
