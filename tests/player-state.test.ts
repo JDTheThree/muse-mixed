@@ -1159,3 +1159,61 @@ describe('graphical progress bar', () => {
     }
   });
 });
+
+describe('Player audio quality and Opus passthrough', () => {
+  it('uses zero-transcode Opus passthrough (inlineVolume: false) at 100% volume when voice ducking is off', async () => {
+    const {getStream, player} = makeReadyPlayer();
+    player.add(makeSong('Studio Track'));
+    getStream.mockResolvedValueOnce(Readable.from([]));
+
+    await player.play();
+
+    expect(dependencyMocks.createAudioResource).toHaveBeenCalledWith(expect.anything(), {
+      inputType: 'webm-opus',
+      inlineVolume: false,
+    });
+  });
+
+  it('enables inlineVolume and matches the voice channel bitrate with FEC when volume is below 100%', async () => {
+    const setBitrate = vi.fn();
+    const setFEC = vi.fn();
+    const setVolume = vi.fn();
+    dependencyMocks.createAudioResource.mockImplementationOnce((sourceStream: Readable) => ({
+      sourceStream,
+      volume: {setVolume},
+      encoder: {setBitrate, setFEC},
+    }));
+
+    const {getStream, player} = makeReadyPlayer();
+    (player as unknown as {currentChannel?: {bitrate: number}}).currentChannel = {bitrate: 256_000};
+    player.setVolume(75);
+    player.add(makeSong('Quieter Track'));
+    getStream.mockResolvedValueOnce(Readable.from([]));
+
+    await player.play();
+
+    expect(dependencyMocks.createAudioResource).toHaveBeenCalledWith(expect.anything(), {
+      inputType: 'webm-opus',
+      inlineVolume: true,
+    });
+    expect(setBitrate).toHaveBeenCalledWith(256_000);
+    expect(setFEC).toHaveBeenCalledWith(true);
+    expect(setVolume).toHaveBeenCalledWith(0.75);
+  });
+
+  it('recreates the stream from the current position when volume changes mid-song during Opus passthrough', async () => {
+    dependencyMocks.createAudioResource.mockImplementationOnce((sourceStream: Readable) => ({
+      sourceStream,
+    }));
+
+    const {getStream, player} = makeReadyPlayer();
+    player.add(makeSong('Passthrough Track'));
+    getStream.mockResolvedValueOnce(Readable.from([]));
+    await player.play();
+
+    const seek = vi.spyOn(player, 'seek').mockResolvedValue(undefined);
+    player.setVolume(60);
+
+    expect(seek).toHaveBeenCalledWith(0);
+  });
+});

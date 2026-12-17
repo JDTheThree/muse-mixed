@@ -2,8 +2,10 @@
   <img width="250" height="250" src="https://raw.githubusercontent.com/museofficial/muse/master/.github/logo.png">
 </p>
 
-> [!IMPORTANT]
-> Muse is now community-maintained under the [`museofficial`](https://github.com/museofficial) organization. For Docker, use `ghcr.io/museofficial/muse` as the canonical image source. Docker Hub tags may be published as compatibility mirrors, but GHCR is the supported target for new deployments.
+# muse-mixed
+
+> [!NOTE]
+> **`muse-mixed`** is a customized fork of [`museofficial/muse`](https://github.com/museofficial/muse) with a built-in Discord OAuth2 web dashboard, credential-free Spotify → YouTube Music matching, per-server customizable `/play` commands, persistent local SQLite caching, faster startup, and zero-transcode Opus audio quality upgrades.
 
 ------
 
@@ -11,29 +13,39 @@ Muse is a **highly-opinionated midwestern self-hosted** Discord music bot **that
 
 ![Hero graphic](.github/hero.png)
 
-## Features
+## What's New in `muse-mixed`
+
+- 🌐 **Built-in Browser Dashboard (Discord OAuth2)** — Control playback from any browser (`WEB_ENABLED=true`): view Now Playing & Up Next in real time over SSE, switch between shared Discord servers, queue songs/playlists, play/pause, skip, and clear the queue. Zero extra npm dependencies; works locally or over HTTPS via Tailscale Funnel / Cloudflare Tunnel.
+- ✏️ **Customizable `/play` Command Per Server** — Rename `/play` to any valid slash-command word per guild with `/config set-play-command <name>`. Updates live in Discord without restarting the bot.
+- 🎵 **Credential-Free Spotify Links → Studio Audio** — Paste `open.spotify.com` track, album, or playlist links without needing Spotify Developer API keys. `muse-mixed` reads Spotify's embed metadata and matches official **YouTube Music Art Tracks** (duration-verified) for exact studio audio, with optional Odesli (`ODESLI_API_KEY`) support and fallback to Muse's normal YouTube search. Keyword and YouTube searches stay directly on YouTube.
+- 🗄️ **Permanent Local SQLite Track & Keyword Caches** — Caches resolved Spotify URLs (`SpotifyLinkCache`) and keyword searches (`KeywordLinkCache`) locally in SQLite for instant repeat lookups and lower YouTube API quota usage, automatically evicting entries if a YouTube video becomes unavailable.
+- ⚡ **Faster Initial Playback** — Persistent `yt-dlp` cache directory, skipped eager `--check-formats` probes (with automatic validated refresh on HTTP 403), fast FFmpeg probing with native WebM/Opus stream copy, and parallel voice connection + song lookup.
+- 🎧 **Higher Audio Quality** — Uses **zero-transcode Opus passthrough** (`inlineVolume: false`) at 100% volume when voice ducking is off so YouTube's native Opus packets go straight to Discord untouched. When volume control or ducking is active, matches the Opus encoder bitrate to your Discord voice channel with FEC enabled, and uses `256k` `-application audio` when FFmpeg transcodes (SoundCloud, AAC, or seeking).
+- 🔇 **Cleaner SponsorBlock Logs** — Silently handles and caches SponsorBlock `404` ("no segments") responses for tracks without skip segments.
+
+## Core Muse Features
 
 - 🎥 Livestreams
 - ☁️ SoundCloud tracks, share links, and playlists
 - ⏩ Seeking within a song/video
-- 💾 Local caching for better performance
+- 💾 Local audio caching for better performance
 - 📋 No vote-to-skip - this is anarchy, not a democracy
-- ↔️ Autoconverts playlists / artists / albums / songs from Spotify
 - ⭐ Users can save favorite queries for reuse
-- 1️⃣ Muse instance supports multiple guilds
+- 1️⃣ Single instance supports multiple guilds
 - 🔊 Configurable volume controls, including optional ducking when people speak
 - ✍️ Written in TypeScript, easily extendable
 - ❤️ Loyal Packers fan
 
 ## Running
 
-Muse is written in TypeScript. You can either run Muse with Docker (recommended) or directly with Node.js. Both methods require the Discord and YouTube API keys below. Spotify keys are optional and enable Spotify URL conversion:
+`muse-mixed` is written in TypeScript and can be run with Docker (recommended) or directly with Node.js. Both methods require a Discord bot token and YouTube API key. **Spotify API keys are no longer required** for Spotify tracks, albums, or playlists (Spotify links resolve automatically via embed metadata + YouTube Music).
 
-- `DISCORD_TOKEN` can be acquired [here](https://discordapp.com/developers/applications) by creating a 'New Application', then going to 'Bot'.
-- `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` can be acquired [here](https://developer.spotify.com/dashboard/applications) with 'Create a Client ID'.
-- `YOUTUBE_API_KEY` can be acquired by [creating a new project](https://console.developers.google.com) in Google's Developer Console, enabling the YouTube API, and creating an API key under credentials.
+- `DISCORD_TOKEN` — acquired from the [Discord Developer Portal](https://discord.com/developers/applications) under **Bot**.
+- `YOUTUBE_API_KEY` — acquired from [Google Cloud Console](https://console.cloud.google.com) by enabling **YouTube Data API v3** and creating an API key.
+- *(Optional — Web Dashboard)* `WEB_ENABLED=true`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `WEB_BASE_URL`, `WEB_SESSION_SECRET`.
+- *(Optional — Spotify / Odesli)* `SPOTIFY_CLIENT_ID` + `SPOTIFY_CLIENT_SECRET` (only needed for legacy Spotify API fallback) and `ODESLI_API_KEY` (only if you have a private Odesli API key).
 
-Muse will log a URL when run. Open this URL in a browser to invite Muse to your server. Muse will DM the server owner after it's added with setup instructions.
+Muse will log an invite URL on startup. Open it in a browser to invite the bot to your server.
 
 The shared player card uses labeled buttons for previous track, rewind,
 pause/resume, fast-forward, next track, queue, and shuffle. Use `/stop` to stop
@@ -45,52 +57,38 @@ Reactions** or **Manage Messages**.
 
 A 64-bit OS is required to run Muse.
 
-### Versioning
+### 🐳 Docker (recommended)
 
-The `master` branch acts as the developing / bleeding edge branch and is not guaranteed to be stable.
-
-When running a production instance, I recommend that you use the [latest release](https://github.com/museofficial/muse/releases/).
-
-
-### 🐳 Docker
-
-There are a variety of image tags available:
-- `:2`: versions >= 2.0.0
-- `:2.1`: versions >= 2.1.0 and < 2.2.0
-- `:2.1.1`: an exact version specifier
-- `:latest`: whatever the latest version is
-- `:yt-dlp-latest`: the latest release rebuilt with the newest available `yt-dlp`
-
-(Replace empty config strings with correct values.)
+Clone `muse-mixed` and build locally with Docker Compose:
 
 ```bash
-docker run -it -v "$(pwd)/data":/data -e DISCORD_TOKEN='' -e SPOTIFY_CLIENT_ID='' -e SPOTIFY_CLIENT_SECRET='' -e YOUTUBE_API_KEY='' ghcr.io/museofficial/muse:latest
+git clone https://github.com/JDTheThree/muse-mixed.git
 ```
 
-This starts Muse and creates a data directory in your current directory.
-
-You can also store your tokens in an environment file and make it available to your container. By default, the container will look for a `/config` environment file. You can customize this path with the `ENV_FILE` environment variable to use with, for example, [docker secrets](https://docs.docker.com/engine/swarm/secrets/). 
-
-**Docker Compose**:
+**Docker Compose** (`docker-compose.yml`):
 
 ```yaml
 services:
   muse:
-    image: ghcr.io/museofficial/muse:latest
-    restart: always
+    build: ./muse-mixed   # path to your muse-mixed clone
+    image: muse-mixed:latest
+    container_name: muse_music_bot
+    restart: unless-stopped
     volumes:
-      - ./muse:/data
-      # Optional: mount YouTube-only cookies for age-restricted videos.
-      # - ./youtube-cookies.txt:/run/secrets/youtube-cookies.txt:ro
-    environment:
-      - DISCORD_TOKEN=
-      - YOUTUBE_API_KEY=
-      - SPOTIFY_CLIENT_ID=
-      - SPOTIFY_CLIENT_SECRET=
-      # - YT_DLP_COOKIES_PATH=/run/secrets/youtube-cookies.txt
+      - ./data:/data
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:3000:3000"   # bind to localhost if using Tailscale Funnel / reverse proxy, or "3000:3000" for LAN
 ```
 
-If you keep the same `DISCORD_TOKEN`, reuse the same `/data` volume, and point your Compose service at a newer image tag, Muse will come back up with the same bot identity and persisted database/cache.
+Then start (or rebuild after pulling updates):
+
+```bash
+docker compose up -d --build muse
+```
+
+If you are migrating from upstream `ghcr.io/museofficial/muse`, keep the same `DISCORD_TOKEN` and mount your existing `./data:/data` volume — Prisma migrations run automatically on startup and preserve your existing guild settings, favorites, and cache.
 
 ### Node.js
 
@@ -99,23 +97,58 @@ If you keep the same `DISCORD_TOKEN`, reuse the same `/data` volume, and point y
 * ffmpeg (4.1 or later)
 * `yt-dlp` on your `PATH` (or set `YT_DLP_PATH` to its full path)
 
-1. `git clone https://github.com/museofficial/muse.git && cd muse`
+1. `git clone https://github.com/JDTheThree/muse-mixed.git && cd muse-mixed`
 2. Copy `.env.example` to `.env` and populate with values
-3. I recommend checking out a tagged release with `git checkout v[latest release]`
-4. `yarn install` (or `npm i`)
-5. `yarn start` (or `npm run start`)
+3. `yarn install` (or `npm i`)
+4. `yarn start` (or `npm run start`)
 
 **Note**: if you're on Windows, you may need to manually set the ffmpeg path. See [#345](https://github.com/museofficial/muse/issues/345) for details.
 
 ### Local validation
 
-Run the behavior suite locally with:
+Run the build, linter, and behavior test suite locally with:
 
 ```bash
-npm test
+yarn build
+yarn lint
+yarn test
 ```
 
 ## ⚙️ Additional configuration (advanced)
+
+### Browser Dashboard & Remote Access
+
+Enable the built-in web UI by setting these variables in `.env`:
+
+```env
+WEB_ENABLED=true
+WEB_PORT=3000
+WEB_BASE_URL=http://localhost:3000
+WEB_SESSION_SECRET=<64-char-random-hex>
+DISCORD_CLIENT_ID=<your-discord-application-client-id>
+DISCORD_CLIENT_SECRET=<your-discord-oauth2-client-secret>
+```
+
+1. In the [Discord Developer Portal](https://discord.com/developers/applications) → your application → **OAuth2 → Redirects**, add `${WEB_BASE_URL}/auth/callback` (exact match, no trailing slash) and save.
+2. Users sign in with Discord OAuth2, only see servers they share with the bot, and must be in a voice channel on that server to queue tracks or control playback.
+3. **Public HTTPS without router port forwarding (Tailscale Funnel):**
+   - Run `tailscale funnel --bg 3000` (and `tailscale set --unattended` on Windows to auto-connect on reboot).
+   - Set `WEB_BASE_URL=https://<your-machine>.<your-tailnet>.ts.net` in `.env` (`https://` automatically enables `Secure` session cookies).
+   - Add `https://<your-machine>.<your-tailnet>.ts.net/auth/callback` to Discord OAuth2 Redirects and restart the container.
+
+### Custom `/play` Command Name
+
+Per-server admins can rename `/play` to any valid Discord slash command word (1–32 lowercase letters, numbers, `-`, or `_`, not colliding with existing commands):
+
+- `/config set-play-command <word>` — e.g. `/config set-play-command jam` replaces `/play` with `/jam` in that server immediately.
+- `/config get` — displays the server's current play command name alongside other settings.
+
+*(Requires guild-level command registration, which is the default when `REGISTER_COMMANDS_ON_BOT` is not enabled.)*
+
+### Audio Quality Tips
+
+- **Raise your Discord voice channel bitrate**: Discord defaults voice channels to 64 kbps. Edit your music voice channel and raise **Bitrate** to **96 kbps** (free) or **128 / 256 / 384 kbps** (Server Boost Levels 1–3).
+- **Keep volume at 100% (with ducking off)** to stay on `muse-mixed`'s zero-transcode Opus passthrough path for YouTube tracks. If you use `/volume` or voice ducking, the Opus encoder automatically matches your channel bitrate with FEC enabled.
 
 ### Playback display and controls
 

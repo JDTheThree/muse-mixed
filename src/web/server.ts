@@ -2,7 +2,7 @@ import http, {type IncomingMessage, type Server, type ServerResponse} from 'node
 import type {AddressInfo} from 'node:net';
 import {URL} from 'node:url';
 import {Client, type Guild} from 'discord.js';
-import {inject, injectable, optional} from 'inversify';
+import {inject, injectable, unmanaged} from 'inversify';
 import {TYPES} from '../types.js';
 import PlayerManager from '../managers/player.js';
 import AddQueryToQueue from '../services/add-query-to-queue.js';
@@ -139,7 +139,7 @@ export default class WebDashboardServer {
     @inject(TYPES.Client) client: Client,
     @inject(TYPES.Managers.Player) playerManager: PlayerManager,
     @inject(TYPES.Services.AddQueryToQueue) addQueryToQueue: AddQueryToQueue,
-    @optional() codeExchanger: DiscordCodeExchanger = exchangeDiscordCode,
+    @unmanaged() codeExchanger: DiscordCodeExchanger = exchangeDiscordCode,
   ) {
     this.client = client;
     this.playerManager = playerManager;

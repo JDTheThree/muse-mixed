@@ -162,6 +162,7 @@ const makeFfmpegCommand = ({deferProcessResult = false, emptyOutput = false, han
 } = {}) => {
   const handlers = new Map<string, (...args: unknown[]) => void>();
   const command = {
+    audioBitrate: vi.fn(() => command),
     audioCodec: vi.fn(() => command),
     inputOptions: vi.fn(() => command),
     kill: vi.fn(),
@@ -171,6 +172,7 @@ const makeFfmpegCommand = ({deferProcessResult = false, emptyOutput = false, han
       return command;
     }),
     outputFormat: vi.fn(() => command),
+    outputOptions: vi.fn(() => command),
     pipe: vi.fn((destination: {end(): void; write(chunk: Buffer): void}) => {
       if (startupError) {
         handlers.get('error')?.(startupError);
@@ -656,6 +658,8 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     const command = dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>;
 
     expect(command.audioCodec).toHaveBeenCalledWith('copy');
+    expect(command.audioBitrate).not.toHaveBeenCalled();
+    expect(command.outputOptions).not.toHaveBeenCalled();
     expect(command.outputFormat).toHaveBeenCalledWith('webm');
     stream.destroy();
     await flushAsyncWork();
@@ -710,6 +714,8 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     ]);
     expect(command.noVideo).toHaveBeenCalledOnce();
     expect(command.audioCodec).toHaveBeenCalledWith('libopus');
+    expect(command.audioBitrate).toHaveBeenCalledWith('256k');
+    expect(command.outputOptions).toHaveBeenCalledWith(['-application', 'audio', '-vbr', 'on']);
     expect(command.outputFormat).toHaveBeenCalledWith('webm');
 
     stream.destroy();

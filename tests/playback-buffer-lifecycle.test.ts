@@ -35,7 +35,9 @@ const makeFfmpeg = () => {
     inputOptions: () => command,
     noVideo: () => command,
     audioCodec: () => command,
+    audioBitrate: () => command,
     outputFormat: () => command,
+    outputOptions: () => command,
     on: (event: string, handler: (...args: unknown[]) => void) => {
       handlers.set(event, handler);
       return command;

@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import {ChannelType, Collection} from 'discord.js';
+import {Container} from 'inversify';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -13,6 +14,7 @@ vi.mock('../src/utils/get-guild-settings.js', () => ({
 import {loadWebDashboardConfig} from '../src/web/config.js';
 import WebDashboardServer from '../src/web/server.js';
 import {MediaSource, STATUS, type QueuedSong} from '../src/services/player-types.js';
+import {TYPES} from '../src/types.js';
 
 const makeSong = (title: string, url = 'dQw4w9WgXcQ'): QueuedSong => ({
   source: MediaSource.Youtube,
@@ -343,5 +345,16 @@ describe('WebDashboardServer HTTP, OAuth2, SSE, and playback API', () => {
       error: 'You must be in a voice channel in this server to control playback.',
     });
     expect(player.pause).not.toHaveBeenCalled();
+  });
+
+  it('resolves WebDashboardServer cleanly through an Inversify container', () => {
+    const testContainer = new Container();
+    testContainer.bind(TYPES.Client).toConstantValue({});
+    testContainer.bind(TYPES.Managers.Player).toConstantValue({});
+    testContainer.bind(TYPES.Services.AddQueryToQueue).toConstantValue({});
+    testContainer.bind<WebDashboardServer>(TYPES.Services.WebDashboardServer).to(WebDashboardServer).inSingletonScope();
+
+    const resolved = testContainer.get<WebDashboardServer>(TYPES.Services.WebDashboardServer);
+    expect(resolved).toBeInstanceOf(WebDashboardServer);
   });
 });

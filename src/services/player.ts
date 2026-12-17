@@ -52,6 +52,10 @@ const PREFETCH_LEAD_SECONDS = 60;
 const PREFETCH_MAX_AGE_MS = 10 * 60 * 1000;
 const VOICE_CONNECTION_ATTEMPTS = 3;
 const VOICE_CONNECTION_ATTEMPT_TIMEOUT_MS = 20_000;
+const DEFAULT_OPUS_BITRATE = 128_000;
+const MIN_OPUS_BITRATE = 64_000;
+const MAX_OPUS_BITRATE = 384_000;
+const FFMPEG_OPUS_BITRATE = '256k';
 
 const sanitizeFfmpegError = (error: unknown) => {
   const detail = error instanceof Error ? error.message : String(error);
@@ -157,6 +161,7 @@ export default class {
   private voiceActivityVolumeTarget?: number;
   private voiceActivitySessionGeneration = 0;
   private hasRegisteredVoiceActivityListener = false;
+  private turnDownVolumeWhenPeopleSpeak = false;
 
   constructor(
     fileCache: FileCacheProvider,
@@ -264,6 +269,7 @@ export default class {
       this.volumeBeforeVoiceActivity = undefined;
       this.voiceActivityVolumeTarget = undefined;
       this.hasRegisteredVoiceActivityListener = false;
+      this.turnDownVolumeWhenPeopleSpeak = false;
     }
 
     this.listeningSession?.finish(reason);
@@ -410,6 +416,7 @@ export default class {
 
   registerVoiceActivityListener(guildSettings: Setting) {
     const {turnDownVolumeWhenPeopleSpeak, turnDownVolumeWhenPeopleSpeakTarget} = guildSettings;
+    this.turnDownVolumeWhenPeopleSpeak = Boolean(turnDownVolumeWhenPeopleSpeak);
     const {voiceConnection, currentChannel} = this;
     if (!turnDownVolumeWhenPeopleSpeak || !voiceConnection || !currentChannel) {
       return;
@@ -678,6 +685,7 @@ export default class {
     }
 
     this.defaultVolume = settings.defaultVolume ?? DEFAULT_VOLUME;
+    this.turnDownVolumeWhenPeopleSpeak = Boolean(settings.turnDownVolumeWhenPeopleSpeak);
 
     for (let attempt = 1; attempt <= VOICE_CONNECTION_ATTEMPTS; attempt++) {
       const voiceConnection = joinVoiceChannel({
@@ -1716,7 +1724,15 @@ export default class {
         .inputOptions(options?.ffmpegInputOptions ?? ['-re'])
         .noVideo()
         .audioCodec(options.copyAudio ? 'copy' : 'libopus')
-        .outputFormat('webm')
+        .outputFormat('webm');
+
+      if (!options.copyAudio) {
+        stream
+          .audioBitrate(FFMPEG_OPUS_BITRATE)
+          .outputOptions(['-application', 'audio', '-vbr', 'on']);
+      }
+
+      stream
         .on('error', error => {
           destroyCacheWrite();
 
@@ -1787,11 +1803,35 @@ export default class {
     });
   }
 
+  private shouldUseInlineVolume(): boolean {
+    return this.getVolume() !== DEFAULT_VOLUME || this.turnDownVolumeWhenPeopleSpeak;
+  }
+
+  private getTargetOpusBitrate(): number {
+    const channelBitrate = this.currentChannel?.bitrate;
+    if (typeof channelBitrate === 'number' && Number.isFinite(channelBitrate) && channelBitrate > 0) {
+      return Math.min(Math.max(Math.round(channelBitrate), MIN_OPUS_BITRATE), MAX_OPUS_BITRATE);
+    }
+
+    return DEFAULT_OPUS_BITRATE;
+  }
+
   private createAudioStream(stream: Readable) {
+    const inlineVolume = this.shouldUseInlineVolume();
     const resource = createAudioResource(stream, {
       inputType: StreamType.WebmOpus,
-      inlineVolume: true,
+      inlineVolume,
     });
+
+    if (inlineVolume && resource.encoder) {
+      try {
+        resource.encoder.setBitrate(this.getTargetOpusBitrate());
+        resource.encoder.setFEC(true);
+      } catch (error: unknown) {
+        debug(`Could not configure Opus encoder settings for guild ${this.guildId}: ${sanitizeFfmpegError(error)}`);
+      }
+    }
+
     this.audioResourceInputs.set(resource, stream);
     return resource;
   }
@@ -1799,14 +1839,40 @@ export default class {
   private playAudioPlayerResource(resource: AudioResource) {
     if (this.audioPlayer !== null) {
       this.audioResource = resource;
-      this.setAudioPlayerVolume();
+      if (resource.volume) {
+        this.setAudioPlayerVolume();
+      }
+
       this.audioPlayer.play(this.audioResource);
     }
   }
 
   private setAudioPlayerVolume(level?: number) {
-    // Audio resource expects a float between 0 and 1 to represent level percentage
-    this.audioResource?.volume?.setVolume((level ?? this.getVolume()) / 100);
+    const targetVolume = level ?? this.getVolume();
+    if (this.audioResource?.volume) {
+      // Audio resource expects a float between 0 and 1 to represent level percentage
+      this.audioResource.volume.setVolume(targetVolume / 100);
+      return;
+    }
+
+    if (!this.audioResource || targetVolume === DEFAULT_VOLUME) {
+      return;
+    }
+
+    // Current stream is using zero-transcode Opus passthrough; recreate it with inlineVolume enabled.
+    const currentSong = this.getCurrent();
+    if (this.status === STATUS.PLAYING && currentSong) {
+      const switchStream = currentSong.isLive
+        ? this.play()
+        : this.seek(this.getPosition());
+      void switchStream.catch((error: unknown) => {
+        console.warn(`Could not recreate audio stream after volume change for guild ${this.guildId}: ${sanitizeFfmpegError(error)}`);
+      });
+    } else if (this.status === STATUS.PAUSED && this.audioPlayer) {
+      this.stopAudioPlayer(true);
+      this.audioPlayer = null;
+      this.audioResource = null;
+    }
   }
 
   private stopAudioPlayer(force = false): void {

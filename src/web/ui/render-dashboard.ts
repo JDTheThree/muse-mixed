@@ -11,9 +11,40 @@ export const renderDashboardHtml = (): string => `<!doctype html>
     <div class="login-card">
       <div class="brand-mark">🎧</div>
       <h1>muse-mixed</h1>
-      <p>Sign in with Discord to view what's playing, manage the queue, and play songs from your browser.</p>
+      <p class="login-subtitle">Self-hosted Discord music bot with a live browser dashboard, studio-quality audio, and credential-free Spotify playback.</p>
+      <ul class="intro-features">
+        <li>
+          <span class="intro-icon">🎛️</span>
+          <div>
+            <strong>Live Browser Controls</strong>
+            <span>Queue songs &amp; playlists, play/pause, skip, clear queue, and switch between shared servers in real time.</span>
+          </div>
+        </li>
+        <li>
+          <span class="intro-icon">🎵</span>
+          <div>
+            <strong>Spotify Links → Studio Audio</strong>
+            <span>Paste Spotify tracks, albums, or playlists — matched directly to official YouTube Music audio without Spotify API keys.</span>
+          </div>
+        </li>
+        <li>
+          <span class="intro-icon">⚡</span>
+          <div>
+            <strong>Fast Start &amp; Opus Passthrough</strong>
+            <span>Zero-transcode Opus passthrough, local SQLite link caching, and fast startup with parallel voice joins.</span>
+          </div>
+        </li>
+        <li>
+          <span class="intro-icon">✏️</span>
+          <div>
+            <strong>Custom <code>/play</code> Per Server</strong>
+            <span>Admins can rename <code>/play</code> per Discord server anytime via <code>/config set-play-command</code>.</span>
+          </div>
+        </li>
+      </ul>
       <div id="login-error" class="banner error hidden"></div>
       <a href="/auth/login" class="btn btn-primary" style="width: 100%;">Sign in with Discord</a>
+      <p class="login-footnote">Join a voice channel in any shared server to control playback.</p>
     </div>
   </section>
 

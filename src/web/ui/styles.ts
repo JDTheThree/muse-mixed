@@ -56,11 +56,11 @@ a:hover {
 
 .login-card {
   width: 100%;
-  max-width: 420px;
+  max-width: 520px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 36px 28px;
+  padding: 36px 28px 30px;
   text-align: center;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
 }
@@ -75,10 +75,62 @@ a:hover {
   font-size: 26px;
 }
 
-.login-card p {
-  margin: 0 0 24px;
+.login-subtitle {
+  margin: 0 0 22px;
   color: var(--muted);
   font-size: 14px;
+}
+
+.intro-features {
+  list-style: none;
+  margin: 0 0 24px;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+  text-align: left;
+}
+
+.intro-features li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.intro-icon {
+  font-size: 18px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.intro-features strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 2px;
+}
+
+.intro-features span {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.intro-features code {
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text);
+}
+
+.login-footnote {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .topbar {
