@@ -723,6 +723,21 @@ describe('AddQueryToQueue SponsorBlock trimming', () => {
     expect(getSegments).toHaveBeenCalledTimes(1);
     warning.mockRestore();
   });
+
+  it('silently treats SponsorBlock status=404 ResponseError as no skip segments', async () => {
+    const player = {};
+    const {service} = makeService({player});
+    const notFound = Object.assign(new Error('[SponsorBlock] Not Found'), {status: 404});
+    setSponsorBlock(service, vi.fn().mockRejectedValue(notFound));
+    const song = makeSong('Art Track');
+    const original = {...song};
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(skipNonMusicSegments(service, song)).resolves.toBe(song);
+    expect(song).toEqual(original);
+    expect(warning).not.toHaveBeenCalled();
+    warning.mockRestore();
+  });
 });
 
 
