@@ -453,6 +453,7 @@ describe('PLAY-13 private cookie-copy preservation', () => {
       url: 'https://media.example/audio.webm',
       headers: {'User-Agent': 'Muse test'},
       isLive: false,
+      canCopyOpus: false,
     });
 
     expect(dependencyMocks.execa).toHaveBeenCalledOnce();
