@@ -641,7 +641,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     });
   });
 
-  it('uses FFmpeg audio stream copy when yt-dlp returns native webm/opus without seek', async () => {
+  it('uses FFmpeg audio stream copy when yt-dlp returns native webm/opus without seek (including normal to bounds)', async () => {
     dependencyMocks.execa.mockResolvedValue({
       stdout: JSON.stringify({
         url: 'https://media.example/native-opus.webm',
@@ -653,8 +653,8 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     });
     const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
     const stream = await (player as unknown as {
-      getStream(input: QueuedSong): Promise<Readable>;
-    }).getStream(makeUncachedYouTubeSong('Native Opus'));
+      getStream(input: QueuedSong, options?: {seek?: number; to?: number}): Promise<Readable>;
+    }).getStream(makeUncachedYouTubeSong('Native Opus'), {seek: 0, to: 180});
     const command = dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>;
 
     expect(command.audioCodec).toHaveBeenCalledWith('copy');
@@ -662,6 +662,31 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     expect(command.outputOptions).not.toHaveBeenCalled();
     expect(command.outputFormat).toHaveBeenCalledWith('webm');
     stream.destroy();
+    await flushAsyncWork();
+  });
+
+  it('uses FFmpeg audio stream copy for cached webm/opus replays without seek and transcodes when seeking', async () => {
+    const fileCache = {
+      getEntryFor: vi.fn().mockResolvedValue({generation: 'gen-1', path: '/cache/track.webm'}),
+    };
+    const player = new Player(fileCache as never, GUILD_ID);
+    const getStream = (player as unknown as {
+      getStream(input: QueuedSong, options?: {seek?: number; to?: number}): Promise<Readable>;
+    }).getStream.bind(player);
+
+    const replayStream = await getStream(makeUncachedYouTubeSong('Cached Track'), {seek: 0, to: 180});
+    const replayCommand = dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>;
+    expect(replayCommand.audioCodec).toHaveBeenCalledWith('copy');
+    expect(replayCommand.audioBitrate).not.toHaveBeenCalled();
+    expect(replayCommand.outputOptions).not.toHaveBeenCalled();
+    replayStream.destroy();
+
+    const seekStream = await getStream(makeUncachedYouTubeSong('Cached Track'), {seek: 45, to: 180});
+    const seekCommand = dependencyMocks.ffmpeg.mock.results[1].value as ReturnType<typeof makeFfmpegCommand>;
+    expect(seekCommand.audioCodec).toHaveBeenCalledWith('libopus');
+    expect(seekCommand.audioBitrate).toHaveBeenCalledWith('256k');
+    expect(seekCommand.outputOptions).toHaveBeenCalledWith(['-application', 'audio', '-vbr', 'on']);
+    seekStream.destroy();
     await flushAsyncWork();
   });
 

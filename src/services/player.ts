@@ -1079,7 +1079,7 @@ export default class {
         cacheKey,
         ffmpegInputOptions: remoteInputOptions,
         cache: shouldCache,
-        copyAudio: Boolean(mediaSource.canCopyOpus) && !options.seek && !options.to,
+        copyAudio: Boolean(mediaSource.canCopyOpus) && !options.seek,
       };
     };
 
@@ -1106,7 +1106,7 @@ export default class {
         cacheKey,
         ffmpegInputOptions: localInputOptions,
         cache: false,
-        copyAudio: false,
+        copyAudio: !options.seek,
       };
     } else {
       let mediaSource = await this.takePrefetchedMediaSource(song);
