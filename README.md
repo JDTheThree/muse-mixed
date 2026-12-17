@@ -59,13 +59,32 @@ A 64-bit OS is required to run Muse.
 
 ### 🐳 Docker (recommended)
 
-Clone `muse-mixed` and build locally with Docker Compose:
+GitHub Actions automatically builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) images to GitHub Container Registry:
+
+- `ghcr.io/jdthethree/muse-mixed:latest` — built on every push to `master`
+- `ghcr.io/jdthethree/muse-mixed:yt-dlp-latest` — rebuilt daily with the latest `yt-dlp`
+
+**Docker Compose** (`docker-compose.yml` using the prebuilt GHCR image):
+
+```yaml
+services:
+  muse:
+    image: ghcr.io/jdthethree/muse-mixed:latest
+    container_name: muse_music_bot
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:3000:3000"   # bind to localhost if using Tailscale Funnel / reverse proxy, or "3000:3000" for LAN
+```
+
+Or build locally from a clone:
 
 ```bash
 git clone https://github.com/JDTheThree/muse-mixed.git
 ```
-
-**Docker Compose** (`docker-compose.yml`):
 
 ```yaml
 services:
@@ -79,13 +98,14 @@ services:
     env_file:
       - .env
     ports:
-      - "127.0.0.1:3000:3000"   # bind to localhost if using Tailscale Funnel / reverse proxy, or "3000:3000" for LAN
+      - "127.0.0.1:3000:3000"
 ```
 
-Then start (or rebuild after pulling updates):
+Then start (or update):
 
 ```bash
-docker compose up -d --build muse
+docker compose pull muse && docker compose up -d muse   # if using GHCR image
+# or: docker compose up -d --build muse                 # if building locally
 ```
 
 If you are migrating from upstream `ghcr.io/museofficial/muse`, keep the same `DISCORD_TOKEN` and mount your existing `./data:/data` volume — Prisma migrations run automatically on startup and preserve your existing guild settings, favorites, and cache.

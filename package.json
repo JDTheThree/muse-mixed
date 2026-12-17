@@ -2,7 +2,7 @@
   "name": "muse",
   "version": "2.12.2",
   "description": "🎧 a self-hosted Discord music bot that doesn't suck ",
-  "repository": "git@github.com:museofficial/muse.git",
+  "repository": "https://github.com/JDTheThree/muse-mixed.git",
   "author": "Max Isom <hi@maxisom.me>",
   "license": "MIT",
   "private": true,

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to rebuild. Defaults to the latest GitHub release.'
+        description: 'Branch or release tag to rebuild. Defaults to latest release, or master if none exists.'
         required: false
         type: string
 
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  REGISTRY_IMAGE: ghcr.io/museofficial/muse
+  REGISTRY_IMAGE: ghcr.io/jdthethree/muse-mixed
 
 jobs:
   refresh:
@@ -50,12 +50,11 @@ jobs:
           fi
 
           if [ -z "${release_tag}" ]; then
-            release_tag="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName)"
+            release_tag="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName 2>/dev/null || true)"
           fi
 
           if [ -z "${release_tag}" ]; then
-            echo "Could not resolve a Muse release tag" >&2
-            exit 1
+            release_tag="master"
           fi
 
           app_version="${release_tag#v}"
@@ -75,7 +74,7 @@ jobs:
             echo "yt_dlp_version=${yt_dlp_version}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Rebuilding Muse ${release_tag} with yt-dlp ${yt_dlp_version}"
+          echo "Rebuilding muse-mixed (${release_tag}) with yt-dlp ${yt_dlp_version}"
 
       - uses: actions/checkout@v6
         with:
@@ -103,8 +102,11 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
+          context: .
           push: true
           platforms: linux/amd64,linux/arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ${{ env.REGISTRY_IMAGE }}:yt-dlp-latest
             ${{ env.REGISTRY_IMAGE }}:yt-dlp-${{ steps.versions.outputs.yt_dlp_version }}
@@ -115,7 +117,7 @@ jobs:
             org.opencontainers.image.revision=${{ steps.build-metadata.outputs.source_sha }}
             org.opencontainers.image.created=${{ steps.build-metadata.outputs.build_date }}
             org.opencontainers.image.version=${{ steps.versions.outputs.app_version }}
-            org.opencontainers.image.description=Muse ${{ steps.versions.outputs.app_version }} rebuilt with yt-dlp ${{ steps.versions.outputs.yt_dlp_version }}
+            org.opencontainers.image.description=muse-mixed (${{ steps.versions.outputs.app_version }}) rebuilt with yt-dlp ${{ steps.versions.outputs.yt_dlp_version }}
           build-args: |
             YT_DLP_VERSION=${{ steps.versions.outputs.yt_dlp_version }}
             COMMIT_HASH=${{ steps.build-metadata.outputs.source_sha }}

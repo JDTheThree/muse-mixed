@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 env:
-  REGISTRY_IMAGE: ghcr.io/museofficial/muse
+  REGISTRY_IMAGE: ghcr.io/jdthethree/muse-mixed
 
 jobs:
   validate:
