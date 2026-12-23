@@ -2,6 +2,14 @@ import {execa} from 'execa';
 import {constants as fsConstants, promises as fs} from 'fs';
 import {tmpdir} from 'os';
 import path from 'path';
+import {elapsedMs, logPlaybackTiming, nowMs} from './timing.js';
+import {
+  extractWithYtDlpWorker,
+  isYtDlpWorkerEnabled,
+  shutdownYtDlpWorker,
+  warmYtDlpWorker,
+  type YtDlpWorkerFailure,
+} from './yt-dlp-worker.js';
 
 const YT_DLP_VERSION_TIMEOUT_MS = 15_000;
 const YT_DLP_UPDATE_TIMEOUT_MS = 120_000;
@@ -151,6 +159,27 @@ const isExecaError = (error: unknown): error is {stderr?: string; shortMessage?:
   && ('stderr' in error || 'shortMessage' in error)
 );
 
+const isWorkerCrashError = (error: unknown): error is YtDlpWorkerFailure => (
+  typeof error === 'object'
+  && error !== null
+  && 'isWorkerCrash' in error
+  && (error as YtDlpWorkerFailure).isWorkerCrash === true
+);
+
+const sanitizeTargetForTiming = (url: string): string => {
+  try {
+    const parsed = new URL(url);
+    const videoId = parsed.searchParams.get('v');
+    if (videoId) {
+      return `youtube:${videoId}`;
+    }
+
+    return parsed.hostname;
+  } catch {
+    return url.length === 11 ? `youtube:${url}` : 'media';
+  }
+};
+
 const toYouTubeWatchUrl = (videoIdOrUrl: string) => videoIdOrUrl.length === 11
   ? `https://www.youtube.com/watch?v=${videoIdOrUrl}`
   : videoIdOrUrl;
@@ -219,17 +248,43 @@ const resolveExecutablePath = async () => {
   return findExecutableOnPath(executable);
 };
 
-const getPythonExecutableForYtDlp = async () => {
+const getPythonExecutableForYtDlp = async (allowPython3Fallback = false) => {
   const executable = await resolveExecutablePath();
   if (!executable) {
     return null;
   }
 
-  const realExecutable = await fs.realpath(executable);
-  const binDirectory = path.dirname(realExecutable);
-  const pythonExecutable = path.join(binDirectory, process.platform === 'win32' ? 'python.exe' : 'python');
+  let realExecutable: string;
+  try {
+    realExecutable = await fs.realpath(executable);
+  } catch {
+    return null;
+  }
 
-  return (await pathExists(pythonExecutable)) ? pythonExecutable : null;
+  const binDirectory = path.dirname(realExecutable);
+  const candidates = process.platform === 'win32'
+    ? ['python.exe']
+    : (allowPython3Fallback ? ['python', 'python3'] : ['python']);
+
+  for (const candidate of candidates) {
+    const pythonExecutable = path.join(binDirectory, candidate);
+    // eslint-disable-next-line no-await-in-loop
+    if (await pathExists(pythonExecutable)) {
+      return pythonExecutable;
+    }
+  }
+
+  return null;
+};
+
+const getPythonExecutableForWorker = async () => getPythonExecutableForYtDlp(true);
+
+export const warmYtDlp = async (): Promise<{started: boolean; version: string | null}> => (
+  warmYtDlpWorker(getPythonExecutableForWorker)
+);
+
+export const shutdownYtDlp = (): void => {
+  shutdownYtDlpWorker();
 };
 
 const updateWithPip = async () => {
@@ -299,6 +354,10 @@ export const updateYtDlp = async (): Promise<YtDlpUpdateResult> => {
     }
   }
 
+  if (updateSucceeded) {
+    shutdownYtDlpWorker();
+  }
+
   let afterVersion: string | null = null;
   try {
     afterVersion = await getYtDlpVersion();
@@ -333,9 +392,11 @@ const extractMedia = async (
   useYouTubeCookies = true,
   checkFormats = false,
 ): Promise<YtDlpResponse & SoundCloudMetadata> => {
+  const startedAt = nowMs();
+
   try {
     return await withTemporaryCookies(async cookiesPath => {
-      const args = [
+      const optionArgs = [
         '--dump-single-json',
         ...(playlistLimit === undefined ? ['--no-playlist'] : ['--flat-playlist', '--playlist-end', String(playlistLimit)]),
         ...(playlistLimit === undefined && checkFormats ? ['--check-formats'] : []),
@@ -352,16 +413,56 @@ const extractMedia = async (
       ];
 
       if (cookiesPath) {
-        args.push('--cookies', cookiesPath);
+        optionArgs.push('--cookies', cookiesPath);
       }
 
-      args.push(url);
+      const runOnce = async (currentOptionArgs: string[]): Promise<{
+        response: YtDlpResponse & SoundCloudMetadata;
+        mode: 'worker' | 'cli';
+        workerExecMs?: number;
+      }> => {
+        if (isYtDlpWorkerEnabled()) {
+          try {
+            const workerResult = await extractWithYtDlpWorker(
+              getPythonExecutableForWorker,
+              currentOptionArgs,
+              url,
+              YT_DLP_EXTRACT_TIMEOUT_MS,
+            );
+            if (workerResult !== null) {
+              if (!workerResult.data || typeof workerResult.data !== 'object') {
+                throw new SyntaxError('yt-dlp worker returned a non-object response');
+              }
 
-      let stdout: string;
-      try {
-        ({stdout} = await execa(getExecutable(), args, {
+              return {
+                response: workerResult.data as YtDlpResponse & SoundCloudMetadata,
+                mode: 'worker',
+                workerExecMs: workerResult.workerExecMs,
+              };
+            }
+          } catch (workerError: unknown) {
+            if (!isWorkerCrashError(workerError)) {
+              throw workerError;
+            }
+          }
+        }
+
+        const {stdout} = await execa(getExecutable(), [...currentOptionArgs, url], {
           timeout: YT_DLP_EXTRACT_TIMEOUT_MS,
-        }));
+        });
+        return {
+          response: JSON.parse(stdout) as YtDlpResponse & SoundCloudMetadata,
+          mode: 'cli',
+        };
+      };
+
+      let result: {
+        response: YtDlpResponse & SoundCloudMetadata;
+        mode: 'worker' | 'cli';
+        workerExecMs?: number;
+      };
+      try {
+        result = await runOnce(optionArgs);
       } catch (error: unknown) {
         if (playlistLimit !== undefined
           || !checkFormats
@@ -372,13 +473,20 @@ const extractMedia = async (
 
         // Format probes discard the underlying HTTP status. Resolve once without
         // probing so FFmpeg can still distinguish deleted media from a temporary failure.
-        const fallbackArgs = args.map(arg => arg === '--check-formats' ? '--no-check-formats' : arg);
-        ({stdout} = await execa(getExecutable(), fallbackArgs, {
-          timeout: YT_DLP_EXTRACT_TIMEOUT_MS,
-        }));
+        const fallbackOptionArgs = optionArgs.map(arg => arg === '--check-formats' ? '--no-check-formats' : arg);
+        result = await runOnce(fallbackOptionArgs);
       }
 
-      return JSON.parse(stdout) as YtDlpResponse & SoundCloudMetadata;
+      logPlaybackTiming('yt-dlp', {
+        mode: result.mode,
+        target: sanitizeTargetForTiming(url),
+        checkFormats,
+        playlist: playlistLimit !== undefined,
+        workerExecMs: result.workerExecMs,
+        totalMs: elapsedMs(startedAt),
+      });
+
+      return result.response;
     }, useYouTubeCookies);
   } catch (error: unknown) {
     if (isExecaError(error)) {

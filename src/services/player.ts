@@ -1,4 +1,5 @@
 import {VoiceChannel} from 'discord.js';
+import {accessSync, constants as fsConstants, createReadStream as createFsReadStream} from 'fs';
 import {Readable} from 'stream';
 import {setTimeout as sleep} from 'timers/promises';
 import hasha from 'hasha';
@@ -38,6 +39,7 @@ import debug from '../utils/debug.js';
 import {getGuildSettings} from '../utils/get-guild-settings.js';
 import {buildPlayingMessageEmbed} from '../utils/build-embed.js';
 import {getSoundCloudMediaSource, getYouTubeMediaSource, YtDlpMediaUnavailableError, type YtDlpMediaSource} from '../utils/yt-dlp.js';
+import {elapsedMs, logPlaybackTiming, nowMs} from '../utils/timing.js';
 import {Setting} from '@prisma/client';
 import {DEFAULT_PLAYING_MESSAGE_UPDATE_INTERVAL_SECONDS} from '../utils/constants.js';
 
@@ -72,6 +74,27 @@ const getMediaIdentifierForLog = (song: QueuedSong) => (
     ? `youtube=${song.url}`
     : `sourceHash=${hasha(song.url).slice(0, 16)}`
 );
+
+const canReadLocalFile = (filePath: string): boolean => {
+  try {
+    accessSync(filePath, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const getStreamSourceMode = (
+  isCached: boolean,
+  stream: Readable,
+  copyAudio: boolean,
+): 'cache-direct' | 'cache-ffmpeg' | 'remote-copy' | 'remote-transcode' => {
+  if (isCached) {
+    return 'bytesRead' in stream ? 'cache-direct' : 'cache-ffmpeg';
+  }
+
+  return copyAudio ? 'remote-copy' : 'remote-transcode';
+};
 
 export class FfmpegMediaUnavailableError extends Error {
   constructor(error: unknown, public readonly reason: 'invalid-output' | 'not-found' | 'unavailable' = 'unavailable') {
@@ -1037,10 +1060,12 @@ export default class {
     options: {seek?: number; to?: number},
     playback?: PlayerPlaybackAttemptContext,
   ): Promise<Readable | null> {
+    const totalStartedAt = nowMs();
     const isCurrent = () => !playback || this.playbackAttempts.owns(playback);
     const cacheKey = this.getAudioCacheKey(song, options.to);
     const cacheHash = this.getHashForCache(cacheKey);
     const cachedEntry = await this.fileCache.getEntryFor(cacheHash);
+    const cacheLookupMs = elapsedMs(totalStartedAt);
     if (!isCurrent()) {
       return null;
     }
@@ -1089,7 +1114,11 @@ export default class {
       ffmpegInputOptions?: string[];
       cache?: boolean;
       copyAudio?: boolean;
+      directLocalFile?: boolean;
     };
+    let prefetched = false;
+    let mediaResolveMs: number | undefined;
+    let availabilityWaitMs: number | undefined;
 
     if (ffmpegInput) {
       const localInputOptions: string[] = [];
@@ -1107,19 +1136,26 @@ export default class {
         ffmpegInputOptions: localInputOptions,
         cache: false,
         copyAudio: !options.seek,
+        directLocalFile: !options.seek,
       };
     } else {
+      const mediaResolveStartedAt = nowMs();
+      const hadPrefetch = this.prefetchedMedia?.song === song;
       let mediaSource = await this.takePrefetchedMediaSource(song);
       if (!isCurrent()) {
         return null;
       }
 
+      prefetched = hadPrefetch && mediaSource !== null;
       mediaSource ??= await this.fetchMediaSource(song);
+      mediaResolveMs = elapsedMs(mediaResolveStartedAt);
       if (!isCurrent()) {
         return null;
       }
 
+      const availabilityStartedAt = nowMs();
       await this.waitForMediaAvailability(mediaSource.availableAt);
+      availabilityWaitMs = elapsedMs(availabilityStartedAt);
       if (!isCurrent()) {
         return null;
       }
@@ -1127,14 +1163,31 @@ export default class {
       readStreamOptions = buildRemoteStreamOptions(mediaSource);
     }
 
+    const streamStartedAt = nowMs();
     try {
-      return await (cachedEntry
+      const stream = await (cachedEntry
         ? this.createReadStream(readStreamOptions)
         : this.createRemoteReadStream(readStreamOptions, isCurrent, async () => {
           const validated = await this.fetchMediaSource(song, true);
           await this.waitForMediaAvailability(validated.availableAt);
           return buildRemoteStreamOptions(validated);
         }));
+
+      if (stream) {
+        logPlaybackTiming('stream', {
+          guild: this.guildId,
+          media: getMediaIdentifierForLog(song),
+          source: getStreamSourceMode(Boolean(cachedEntry), stream, Boolean(readStreamOptions.copyAudio)),
+          prefetched: cachedEntry ? undefined : prefetched,
+          cacheLookupMs,
+          mediaResolveMs,
+          availabilityWaitMs,
+          firstPacketMs: elapsedMs(streamStartedAt),
+          totalMs: elapsedMs(totalStartedAt),
+        });
+      }
+
+      return stream;
     } catch (error: unknown) {
       if (!isCurrent()) {
         return null;
@@ -1599,7 +1652,91 @@ export default class {
     return isCurrent() ? this.createReadStream(currentOptions) : null;
   }
 
-  private async createReadStream(options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean; copyAudio?: boolean}): Promise<Readable> {
+  private async createDirectLocalReadStream(filePath: string): Promise<Readable> {
+    return new Promise((resolve, reject) => {
+      const probeFileStream = createFsReadStream(filePath);
+      const opusProbe = new prismMedia.opus.WebmDemuxer();
+      let settled = false;
+      let startupTimeout: NodeJS.Timeout | undefined;
+
+      const cleanupProbe = () => {
+        if (startupTimeout) {
+          clearTimeout(startupTimeout);
+          startupTimeout = undefined;
+        }
+
+        probeFileStream.unpipe(opusProbe);
+        probeFileStream.destroy();
+        opusProbe.destroy();
+      };
+
+      const failProbe = (error: Error) => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        cleanupProbe();
+        reject(error);
+      };
+
+      opusProbe.once('data', () => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        cleanupProbe();
+        const returnedStream = createFsReadStream(filePath);
+        returnedStream.on('error', error => {
+          if (this.retiredPlaybackStreams.has(returnedStream)
+            && (error as NodeJS.ErrnoException).code === 'ERR_STREAM_PREMATURE_CLOSE') {
+            return;
+          }
+
+          console.error(`Cached playback stream failed for guild ${this.guildId}: ${sanitizeFfmpegError(error)}`);
+        });
+        resolve(returnedStream);
+      });
+
+      opusProbe.once('end', () => {
+        failProbe(new FfmpegMediaUnavailableError(
+          new Error('Cached audio produced no playable Opus audio.'),
+          'invalid-output',
+        ));
+      });
+
+      opusProbe.once('error', error => {
+        failProbe(new FfmpegMediaUnavailableError(error, 'invalid-output'));
+      });
+
+      probeFileStream.once('error', error => {
+        failProbe(new FfmpegStartupError(error));
+      });
+
+      startupTimeout = setTimeout(() => {
+        failProbe(new FfmpegStartupError(
+          new Error(`Cached audio produced no playable audio within ${FFMPEG_STARTUP_TIMEOUT_MS / 1000} seconds.`),
+        ));
+      }, FFMPEG_STARTUP_TIMEOUT_MS);
+
+      probeFileStream.pipe(opusProbe);
+    });
+  }
+
+  private async createReadStream(options: {
+    url: string;
+    cacheKey: string;
+    ffmpegInputOptions?: string[];
+    cache?: boolean;
+    copyAudio?: boolean;
+    directLocalFile?: boolean;
+  }): Promise<Readable> {
+    if (options.directLocalFile && canReadLocalFile(options.url)) {
+      debug('Streaming cached webm/opus file directly without ffmpeg');
+      return this.createDirectLocalReadStream(options.url);
+    }
+
     return new Promise((resolve, reject) => {
       const capacitor = new WriteStream();
       const startupProbeStream = capacitor.createReadStream();
